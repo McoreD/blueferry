@@ -385,3 +385,14 @@ def test_add_device_refuses_more_phones_than_the_parser_keeps(tmp_path):
     with pytest.raises(devices.RegistryError, match="too many phones"):
         devices.add_device("02:00:00:00:02:00", adapter="hci0", path=path)
     assert len(devices.parse_registry(config.read_local_env(path))) == devices.MAX_EXTRA_DEVICES + 1
+
+
+def test_registry_writers_refuse_an_unreadable_file(tmp_path):
+    path = tmp_path / "local.env"
+    _saved(path, "BLUEFERRY_MAC=02:00:00:00:00:01", "BLUEFERRY_ADAPTER=hci0")
+    path.write_bytes(path.read_bytes() + b"\xff\n")  # not UTF-8: unreadable
+    before = path.read_bytes()
+
+    with pytest.raises(devices.RegistryError, match="could not read"):
+        devices.add_device("02:00:00:00:00:02", adapter="hci0", path=path)
+    assert path.read_bytes() == before

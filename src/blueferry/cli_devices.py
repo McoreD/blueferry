@@ -6,6 +6,7 @@ import json
 import typer
 
 from blueferry import config, devices
+from blueferry.audio_activity import audio_activity
 from blueferry.errors import PairingError
 
 devices_app = typer.Typer(
@@ -86,15 +87,24 @@ def remove_device(mac: str) -> None:
     if entry is None:
         _fail("no such phone")
         return
+    removed: tuple[object, ...] = ()
     try:
-        pair_setup.stop_user_service()
-        pair_setup.remove_bond(entry.mac, adapter=entry.adapter, clear_audio=entry.default)
-        devices.remove_device(entry.mac)
-        removed = config.delete_phone_storage(entry.profile_id)
-    except (devices.RegistryError, PairingError) as error:
+        # The same lock forget_device() holds, so a pairing helper or the
+        # daemon cannot race this over the phone's audio rule.
+        with audio_activity():
+            pair_setup.stop_user_service()
+            try:
+                pair_setup.remove_bond(
+                    entry.mac, adapter=entry.adapter, clear_audio=entry.default,
+                )
+                devices.remove_device(entry.mac)
+                removed = config.delete_phone_storage(entry.profile_id)
+            finally:
+                # Never leave BlueFerry stopped, whatever failed above.
+                _restart()
+    except (devices.RegistryError, PairingError, OSError) as error:
         _fail(str(error))
         return
-    _restart()
     tail = f" and erased {len(removed)} stored paths" if removed else ""
     typer.echo(f"Removed {entry.mac}{tail}.")
 

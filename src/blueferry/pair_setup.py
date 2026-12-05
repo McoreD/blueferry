@@ -1568,8 +1568,15 @@ def _handoff_to_daemon(
     add: bool = False,
     transports_changed: TransportCallback | None = None,
 ) -> PairingTransports:
-    saved = config.read_local_env(LOCAL_ENV_PATH)
-    if add and config.is_configured_mac(saved.get("BLUEFERRY_MAC", "")):
+    registered: tuple[devices.DeviceEntry, ...] = ()
+    if add:
+        try:
+            registered = devices.parse_registry(
+                devices.read_values_for_update(LOCAL_ENV_PATH)
+            )
+        except devices.RegistryError as error:
+            raise PairingError(str(error)) from error
+    if add and registered:
         # A second phone: keep the saved default and append this one. An
         # already bonded phone is adopted here without re-pairing, because
         # _run_pairing_transaction() returns early for a paired device.

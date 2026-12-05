@@ -14,7 +14,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from blueferry import config
-from blueferry.private_files import atomic_write_private_text, private_file_lock
+from blueferry.private_files import (
+    atomic_write_private_text,
+    private_file_lock,
+    read_private_text,
+)
 
 log = logging.getLogger(__name__)
 
@@ -170,6 +174,22 @@ def is_qualified_key(key: str) -> bool:
     return split_key(key)[0] != ""
 
 
+def read_values_for_update(target: Path) -> dict[str, str]:
+    """Read `local.env` before rewriting it, refusing an unreadable file.
+
+    `config.read_local_env` answers an empty mapping on any error. A writer
+    that trusted that answer would replace every saved phone, so only a
+    missing file counts as empty here.
+    """
+    try:
+        read_private_text(target, maximum_bytes=config.MAX_CONFIG_FILE_BYTES)
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, ValueError) as error:
+        raise RegistryError(f"could not read the device registry: {error}") from error
+    return config.read_local_env(target)
+
+
 def _write_values(values: Mapping[str, str], target: Path) -> None:
     ordered = [
         "BLUEFERRY_MAC",
@@ -231,7 +251,7 @@ def add_device(
     target = path or config.LOCAL_ENV_PATH
     try:
         with private_file_lock(target):
-            values = config.read_local_env(target)
+            values = read_values_for_update(target)
             entries = list(parse_registry(values))
             if any(entry.mac == normalized for entry in entries):
                 raise RegistryError("that phone is already registered")
@@ -252,7 +272,7 @@ def remove_device(identifier: str, *, path: Path | None = None) -> DeviceEntry:
     target = path or config.LOCAL_ENV_PATH
     try:
         with private_file_lock(target):
-            values = config.read_local_env(target)
+            values = read_values_for_update(target)
             entries = list(parse_registry(values))
             removed = find_entry(entries, identifier)
             if removed is None:
@@ -270,7 +290,7 @@ def set_default_device(identifier: str, *, path: Path | None = None) -> DeviceEn
     target = path or config.LOCAL_ENV_PATH
     try:
         with private_file_lock(target):
-            values = config.read_local_env(target)
+            values = read_values_for_update(target)
             entries = list(parse_registry(values))
             chosen = find_entry(entries, identifier)
             if chosen is None:

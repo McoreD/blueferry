@@ -125,3 +125,21 @@ def test_unknown_phone_is_reported(calls, command):
     assert result.exit_code == 2
     assert "no such phone" in result.output
     assert calls == []
+
+
+def test_remove_restarts_the_service_when_the_bond_cannot_be_removed(calls, monkeypatch):
+    from blueferry.errors import PairingError
+
+    def refuse(mac, **_kwargs):
+        calls.append(f"bond:{mac}")
+        raise PairingError("BlueZ refused")
+
+    monkeypatch.setattr(pair_setup, "remove_bond", refuse)
+
+    result = CliRunner().invoke(cli.app, ["devices", "remove", "02:00:00:00:00:02"])
+
+    assert result.exit_code == 2
+    assert calls == ["stop", "bond:02:00:00:00:00:02", "restart"]
+    assert [e.mac for e in devices.load_registry()] == [
+        "02:00:00:00:00:01", "02:00:00:00:00:02",
+    ]
