@@ -376,6 +376,7 @@ def test_search_runs_asynchronously_on_every_phone(router):
 
     assert len(replies) == 1
     assert replies[0]["conversations"]["total"] == 3
+    assert len(replies[0]["conversations"]["results"]) == 2
 
 
 def test_contacts_are_one_page_per_phone_default_first(router):
@@ -595,3 +596,120 @@ def test_the_router_needs_a_default_phone():
             [_link(_SECOND_ID, _SECOND_MAC, default=False, operations=ops)],
             management=management,
         )
+
+
+# ---- the Messages1 device methods -------------------------------------------
+
+
+def _messages_service(router):
+    """The service's method bodies over the router, without a bus."""
+    from blueferry.dbus_service import MessagesService
+
+    service = MessagesService.__new__(MessagesService)
+    guarded = []
+    service._caller_guard = SimpleNamespace(
+        authorize=lambda sender, action: guarded.append(action),
+    )
+    service.operations = router.router
+    service._projection_worker = SimpleNamespace(submit=lambda *args, **kwargs: None)
+    service._search_worker = SimpleNamespace(submit=lambda *args, **kwargs: None)
+    return service, guarded
+
+
+def test_the_device_methods_answer_json_and_guard_each_action(router):
+    import json
+
+    service, guarded = _messages_service(router)
+
+    assert json.loads(service.ListDevices()) == [{"id": _DEFAULT_ID}, {"id": _SECOND_ID}]
+    assert json.loads(service.SetDefaultDevice(_SECOND_ID)) == {"id": _SECOND_ID}
+    assert service.ReconnectDevice(_SECOND_ID) == f"reconnect:{_SECOND_ID}"
+    assert guarded == ["status", "destructive", "reconnect"]
+
+
+def test_remove_device_replies_once_the_removal_finished(router):
+    import json
+
+    service, guarded = _messages_service(router)
+    pending = []
+    router.management.remove_async = (
+        lambda identifier, reply, failure: pending.append((identifier, reply, failure))
+    )
+    replies, errors = [], []
+
+    service.RemoveDevice(_SECOND_ID, replies.append, errors.append)
+
+    assert guarded == ["destructive"]
+    assert replies == []
+    [(identifier, reply, _failure)] = pending
+    assert identifier == _SECOND_ID
+    reply({"id": _SECOND_ID, "removed_paths": 2})
+    assert [json.loads(value) for value in replies] == [{"id": _SECOND_ID, "removed_paths": 2}]
+    assert errors == []
+
+
+def test_a_failed_removal_is_a_dbus_error(router):
+    service, _guarded = _messages_service(router)
+    router.management.remove_async = (
+        lambda identifier, reply, failure: failure(NotFoundError("unknown phone"))
+    )
+    replies, errors = [], []
+
+    service.RemoveDevice("02:00:00:00:00:09", replies.append, errors.append)
+
+    assert replies == []
+    assert errors[0].get_dbus_name().endswith(".NotFound")
+
+
+def test_device_scoped_reads_are_routed_through_the_router(router):
+    import json
+
+    service, _guarded = _messages_service(router)
+
+    events = json.loads(service.ListEventsForDevice(_SECOND_ID, ["sms_received"], 5))
+    contacts = json.loads(service.ListContactsForDevice("", 0, 10))
+    found = json.loads(service.FindContactsForDevice(_SECOND_ID, "ali"))
+    cards = json.loads(service.ListContactCardsForDevice(_SECOND_ID, 0, 10, "ali"))
+
+    assert all(event["device"] == _SECOND_ID for event in events)
+    assert [contact["device"] for contact in contacts][:1] == [_DEFAULT_ID]
+    assert all(record["device"] == _SECOND_ID for record in found)
+    assert cards["offset"] == 0
+    assert router.second.names()[-1] == "list_contact_cards"
+
+
+def test_device_threads_and_search_wait_for_the_conversations(router):
+    import json
+
+    service, guarded = _messages_service(router)
+    for ops in (router.default, router.second):
+        ops.answers["search_async"] = (
+            lambda query, limit, submit, reply, failure, ops=ops: reply(
+                ops.answers["search"],
+            )
+        )
+    threads, found, errors = [], [], []
+
+    service.ListThreadsForDevice("", 10, threads.append, errors.append)
+    service.SearchForDevice("", "ali", 20, found.append, errors.append)
+
+    assert errors == []
+    assert guarded == ["read", "read"]
+    assert {thread["device"] for thread in json.loads(threads[0])} == {_DEFAULT_ID, _SECOND_ID}
+    assert json.loads(found[0])["conversations"]["total"] == 3
+    assert "prepare_conversations" in router.second.names()
+
+
+def test_a_service_without_the_phone_router_answers_not_ready():
+    import dbus.exceptions
+
+    from blueferry.dbus_service import MessagesService
+
+    service = MessagesService.__new__(MessagesService)
+    service._caller_guard = SimpleNamespace(authorize=lambda sender, action: None)
+    service.operations = _Operations()
+
+    with pytest.raises(dbus.exceptions.DBusException) as raised:
+        service.ListDevices()
+
+    assert raised.value.get_dbus_name().endswith(".NotReady")

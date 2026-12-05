@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING
 
 import dbus
 import dbus.exceptions
@@ -16,9 +15,11 @@ from blueferry.bus import get_session_bus
 from blueferry.client_activation import GTK_CLIENT
 from blueferry.dbus_object import StrictObject
 from blueferry.dbus_security import CallerGuard
+from blueferry.device_operations import DeviceOperations
 from blueferry.errors import (
     BlueFerryError,
     InvalidArgumentsError,
+    NotReadyError,
     OperationFailedError,
     ResponseTooLargeError,
 )
@@ -37,9 +38,6 @@ from blueferry.protocol import (
 from blueferry.protocol import (
     MESSAGES_IFACE as IFACE,
 )
-
-if TYPE_CHECKING:
-    from blueferry.device_operations import DeviceOperations
 
 log = logging.getLogger(__name__)
 
@@ -546,6 +544,156 @@ class MessagesService(StrictObject):
         """Clear the Classic backoff and page the iPhone once now."""
         return self._sync(lambda: self._authorized(
             sender, "reconnect", self.operations.reconnect_phone,
+        ))
+
+    # ---- phones ----------------------------------------------------------
+
+    def _phones(self) -> DeviceOperations:
+        """The phone router; a service built over one BackendOperations has none."""
+        operations = self.operations
+        if not isinstance(operations, DeviceOperations):
+            raise NotReadyError("phone management is unavailable")
+        return operations
+
+    @dbus.service.method(
+        IFACE, in_signature="", out_signature="s", sender_keyword="sender"
+    )
+    def ListDevices(self, sender=None) -> str:
+        return self._sync(lambda: self._authorized(
+            sender, "status",
+            lambda: self._json_response(self._phones().list_devices()),
+        ))
+
+    @dbus.service.method(
+        IFACE, in_signature="s", out_signature="s", sender_keyword="sender"
+    )
+    def SetDefaultDevice(self, device: str, sender=None) -> str:
+        return self._sync(lambda: self._authorized(
+            sender, "destructive",
+            lambda: self._json_response(
+                self._phones().set_default_device(str(device)),
+            ),
+        ))
+
+    @dbus.service.method(
+        IFACE, in_signature="s", out_signature="s",
+        async_callbacks=("reply_handler", "error_handler"),
+        sender_keyword="sender",
+    )
+    def RemoveDevice(
+        self, device: str, reply_handler, error_handler, sender=None,
+    ) -> None:
+        """Forget one phone; the bond and file steps run off the main loop."""
+        def removed(result: dict) -> None:
+            try:
+                encoded = self._json_response(result)
+            except Exception as error:
+                error_handler(self._dbus_error(error))
+                return
+            reply_handler(encoded)
+
+        self._async(lambda: self._authorized(
+            sender, "destructive",
+            lambda: self._phones().remove_device_async(
+                str(device), removed, lambda error: error_handler(self._dbus_error(error)),
+            ),
+        ), error_handler)
+
+    @dbus.service.method(
+        IFACE, in_signature="s", out_signature="s", sender_keyword="sender"
+    )
+    def ReconnectDevice(self, device: str, sender=None) -> str:
+        return self._sync(lambda: self._authorized(
+            sender, "reconnect", lambda: self._phones().reconnect_device(str(device)),
+        ))
+
+    @dbus.service.method(
+        IFACE, in_signature="su", out_signature="s",
+        async_callbacks=("reply_handler", "error_handler"),
+        sender_keyword="sender",
+    )
+    def ListThreadsForDevice(
+        self, device: str, limit: int, reply_handler, error_handler, sender=None,
+    ) -> None:
+        self._conversation_call(
+            sender, "read", lambda: reply_handler(self._json_response(
+                self._phones().list_threads_for_device(str(device), int(limit)),
+            )), error_handler,
+        )
+
+    @dbus.service.method(
+        IFACE, in_signature="sasu", out_signature="s", sender_keyword="sender"
+    )
+    def ListEventsForDevice(self, device: str, kinds, limit: int, sender=None) -> str:
+        return self._sync(lambda: self._authorized(
+            sender, "read",
+            lambda: self._json_response(
+                self._phones().list_events_for_device(str(device), kinds, int(limit)),
+            ),
+        ))
+
+    @dbus.service.method(
+        IFACE, in_signature="ssu", out_signature="s",
+        async_callbacks=("reply_handler", "error_handler"),
+        sender_keyword="sender",
+    )
+    def SearchForDevice(
+        self, device: str, query: str, limit: int, reply_handler, error_handler,
+        sender=None,
+    ) -> None:
+        """Search for one phone or every phone; matching runs on the search worker."""
+        def replied(result: dict) -> None:
+            try:
+                encoded = self._json_response(result)
+            except Exception as error:
+                error_handler(self._dbus_error(error))
+                return
+            reply_handler(encoded)
+
+        self._conversation_call(
+            sender, "read", lambda: self._phones().search_for_device_async(
+                self._search_worker.submit, str(device), str(query), int(limit),
+                replied, lambda error: error_handler(self._dbus_error(error)),
+            ), error_handler,
+        )
+
+    @dbus.service.method(
+        IFACE, in_signature="ss", out_signature="s", sender_keyword="sender"
+    )
+    def FindContactsForDevice(self, device: str, query: str, sender=None) -> str:
+        return self._sync(lambda: self._authorized(
+            sender, "read",
+            lambda: self._json_response(
+                self._phones().find_contacts_for_device(str(device), str(query)),
+            ),
+        ))
+
+    @dbus.service.method(
+        IFACE, in_signature="suu", out_signature="s", sender_keyword="sender"
+    )
+    def ListContactsForDevice(
+        self, device: str, offset: int, limit: int, sender=None,
+    ) -> str:
+        return self._sync(lambda: self._authorized(
+            sender, "read",
+            lambda: self._json_response(
+                self._phones().list_contacts_for_device(str(device), offset, limit),
+            ),
+        ))
+
+    @dbus.service.method(
+        IFACE, in_signature="suus", out_signature="s", sender_keyword="sender"
+    )
+    def ListContactCardsForDevice(
+        self, device: str, offset: int, limit: int, query: str, sender=None,
+    ) -> str:
+        return self._sync(lambda: self._authorized(
+            sender, "read",
+            lambda: self._json_response(
+                self._phones().list_contact_cards_for_device(
+                    str(device), offset, limit, str(query),
+                ),
+            ),
         ))
 
     @dbus.service.method(

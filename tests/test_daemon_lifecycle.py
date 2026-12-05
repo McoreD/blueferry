@@ -1364,6 +1364,30 @@ def test_remove_device_keeps_the_bond_of_a_phone_already_gone_from_the_registry(
     assert isinstance(failures[0], daemon_mod.NotFoundError)
 
 
+def test_a_bond_bluez_would_not_remove_keeps_the_phone_registered(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    monkeypatch.setattr(instance._secondary_links[0], "stop", lambda: None)
+    _inline_worker(instance, monkeypatch)
+
+    def refuse(*args, **kwargs):
+        raise daemon_mod.PairingError("org.bluez.Error.Failed")
+
+    monkeypatch.setattr(daemon_mod, "remove_bond", refuse)
+    monkeypatch.setattr(
+        daemon_mod.devices, "remove_device", lambda mac: pytest.fail("registry changed"),
+    )
+    restarts = []
+    monkeypatch.setattr(daemon_mod.GLib, "idle_add", restarts.append)
+    failures = []
+
+    instance._remove_device_async(_SECOND_ID, pytest.fail, failures.append)
+
+    assert isinstance(failures[0], daemon_mod.NotReadyError)
+    # The stopped link comes back with the restart.
+    assert len(restarts) == 1
+
+
 def test_the_target_check_waits_while_a_phone_is_being_removed(make_daemon, monkeypatch):
     monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
     instance = make_daemon()

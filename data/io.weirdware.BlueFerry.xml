@@ -330,6 +330,86 @@
       <arg name="delivered" type="b" direction="out"/>
       <annotation name="io.weirdware.BlueFerry.Errors" value="InvalidArgs"/>
     </method>
+    <method name="ListDevices">
+      <annotation name="org.freedesktop.DBus.Description"
+                  value="JSON array of the supervised phones: id, mac, adapter, name, default, role, bonded, connected, map, pbap, contacts and events"/>
+      <arg name="json" type="s" direction="out"/>
+      <annotation name="io.weirdware.BlueFerry.Errors"
+                  value="NotReady,ResponseTooLarge"/>
+    </method>
+    <method name="SetDefaultDevice">
+      <annotation name="org.freedesktop.DBus.Description"
+                  value="Make one phone the default; every phone keeps its stored data. The daemon restarts after answering."/>
+      <arg name="device" type="s" direction="in"/>
+      <arg name="json" type="s" direction="out"/>
+      <annotation name="io.weirdware.BlueFerry.Errors"
+                  value="InvalidArgs,NotFound"/>
+    </method>
+    <method name="RemoveDevice">
+      <annotation name="org.freedesktop.DBus.Description"
+                  value="Forget one phone: stop its link, remove its bond, drop its registry entry and erase its stored data. The daemon restarts after answering, also after a failure. NotReady means BlueZ did not remove the bond."/>
+      <arg name="device" type="s" direction="in"/>
+      <arg name="json" type="s" direction="out"/>
+      <annotation name="io.weirdware.BlueFerry.Errors"
+                  value="InvalidArgs,NotFound,NotReady"/>
+    </method>
+    <method name="ReconnectDevice">
+      <arg name="device" type="s" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+      <annotation name="io.weirdware.BlueFerry.Errors"
+                  value="InvalidArgs,NotFound,NotReady"/>
+    </method>
+    <method name="ListThreadsForDevice">
+      <annotation name="org.freedesktop.DBus.Description"
+                  value="ListThreads for one phone, or for every phone when device is empty: newest first across phones, then cut to limit. Another phone's keys carry a dev:&lt;profile_id&gt;/ prefix, and every thread gains device and device_name."/>
+      <arg name="device" type="s" direction="in"/>
+      <arg name="limit" type="u" direction="in"/>
+      <arg name="json" type="s" direction="out"/>
+      <annotation name="io.weirdware.BlueFerry.Errors"
+                  value="InvalidArgs,NotFound,ResponseTooLarge"/>
+    </method>
+    <method name="ListEventsForDevice">
+      <arg name="device" type="s" direction="in"/>
+      <arg name="kinds" type="as" direction="in"/>
+      <arg name="limit" type="u" direction="in"/>
+      <arg name="json" type="s" direction="out"/>
+      <annotation name="io.weirdware.BlueFerry.Errors"
+                  value="InvalidArgs,NotFound,ResponseTooLarge"/>
+    </method>
+    <method name="SearchForDevice">
+      <arg name="device" type="s" direction="in"/>
+      <arg name="query" type="s" direction="in"/>
+      <arg name="limit" type="u" direction="in"/>
+      <arg name="json" type="s" direction="out"/>
+      <annotation name="io.weirdware.BlueFerry.Errors"
+                  value="InvalidArgs,NotFound,NotReady,ResponseTooLarge"/>
+    </method>
+    <method name="FindContactsForDevice">
+      <arg name="device" type="s" direction="in"/>
+      <arg name="query" type="s" direction="in"/>
+      <arg name="json" type="s" direction="out"/>
+      <annotation name="io.weirdware.BlueFerry.Errors"
+                  value="InvalidArgs,NotFound,NotReady,ResponseTooLarge"/>
+    </method>
+    <method name="ListContactsForDevice">
+      <annotation name="org.freedesktop.DBus.Description"
+                  value="One page per phone, the default phone first; another phone's addresses carry a dev:&lt;profile_id&gt;/ prefix."/>
+      <arg name="device" type="s" direction="in"/>
+      <arg name="offset" type="u" direction="in"/>
+      <arg name="limit" type="u" direction="in"/>
+      <arg name="json" type="s" direction="out"/>
+      <annotation name="io.weirdware.BlueFerry.Errors"
+                  value="InvalidArgs,NotFound,NotReady,ResponseTooLarge"/>
+    </method>
+    <method name="ListContactCardsForDevice">
+      <arg name="device" type="s" direction="in"/>
+      <arg name="offset" type="u" direction="in"/>
+      <arg name="limit" type="u" direction="in"/>
+      <arg name="query" type="s" direction="in"/>
+      <arg name="json" type="s" direction="out"/>
+      <annotation name="io.weirdware.BlueFerry.Errors"
+                  value="InvalidArgs,NotFound,NotReady,ResponseTooLarge"/>
+    </method>
   </interface>
   <interface name="io.weirdware.BlueFerry.Presence1">
     <annotation name="org.freedesktop.DBus.Description"

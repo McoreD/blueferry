@@ -72,6 +72,7 @@ from blueferry.errors import (
     InvalidArgumentsError,
     NotFoundError,
     NotReadyError,
+    PairingError,
 )
 from blueferry.events import SmsEvent
 from blueferry.features import FeatureSettings
@@ -2174,7 +2175,12 @@ class Daemon:
             # Another writer removed it after this daemon started; its bond
             # may belong to a new owner of the address now.
             raise NotFoundError("unknown phone")
-        remove_bond(entry.mac, adapter=entry.adapter, clear_audio=entry.default)
+        try:
+            remove_bond(entry.mac, adapter=entry.adapter, clear_audio=entry.default)
+        except PairingError as error:
+            # The phone stays registered and bonded; the restart brings its
+            # link back, and the caller may try again.
+            raise NotReadyError(f"could not remove the Bluetooth bond: {error}") from error
         try:
             devices.remove_device(entry.mac)
         except devices.RegistryError as error:
