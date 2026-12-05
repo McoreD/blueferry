@@ -20,6 +20,7 @@ from blueferry.tui_options import (
     GROUPS,
     SAVED_SWITCHES,
     OptionsScreen,
+    RemovePhoneScreen,
     categories,
 )
 from tests.test_tui import _Backend
@@ -1228,3 +1229,97 @@ def test_a_muted_apps_rebuild_on_a_closing_screen_stops_quietly() -> None:
 def test_a_missing_muted_apps_list_on_a_healthy_screen_still_fails() -> None:
     with pytest.raises(Exception, match="options-muted-apps-list"):
         _rebuild_apps_without_the_list(closing=False)
+
+
+_DEFAULT_ID = "11111111-1111-4111-8111-111111111111"
+_SECOND_ID = "22222222-2222-4222-8222-222222222222"
+
+
+class _PhonesOptionsBackend(_OptionsBackend):
+    """Reports two phones and records the management calls."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.phones = [
+            {"id": _DEFAULT_ID, "name": "Test iPhone", "default": True,
+             "role": "default", "connected": True},
+            {"id": _SECOND_ID, "name": "Second iPhone", "default": False,
+             "role": "secondary", "connected": False},
+        ]
+        self.device_calls: list[tuple] = []
+
+    def status(self) -> BackendStatus:
+        return BackendStatus(
+            daemon=True, map=True, pbap=True, ancs=True,
+            storage_policy="encrypted", storage_state="ready",
+            default_device=_DEFAULT_ID, devices=tuple(self.phones),
+        )
+
+    def set_default_device(self, device: str) -> dict:
+        self.device_calls.append(("default", device))
+        return {"id": device}
+
+    def remove_device(self, device: str) -> dict:
+        self.device_calls.append(("remove", device))
+        return {"id": device}
+
+    def reconnect_device(self, device: str) -> str:
+        self.device_calls.append(("reconnect", device))
+        return "started"
+
+
+def _phone_rows_laid_out(screen) -> bool:
+    """The rows are mounted on a worker and laid out a frame later."""
+    buttons = screen.query("#options-phone-1-remove")
+    return bool(buttons) and buttons.first().region.width > 0
+
+
+def test_phones_section_lists_every_phone_and_acts_on_it() -> None:
+    async def scenario() -> None:
+        backend = _PhonesOptionsBackend()
+        app = _app(backend)
+        async with app.run_test(size=(120, 40)) as pilot:
+            screen = await _open(app, pilot)
+            await _until(pilot, lambda: _phone_rows_laid_out(screen))
+            await pilot.click("#options-phone-1-default")
+            await _until(pilot, lambda: ("default", _SECOND_ID) in backend.device_calls)
+            await pilot.click("#options-phone-1-reconnect")
+            await _until(pilot, lambda: ("reconnect", _SECOND_ID) in backend.device_calls)
+
+    asyncio.run(scenario())
+
+
+def test_removing_a_phone_asks_first() -> None:
+    async def scenario() -> None:
+        backend = _PhonesOptionsBackend()
+        app = _app(backend)
+        async with app.run_test(size=(120, 40)) as pilot:
+            screen = await _open(app, pilot)
+            await _until(pilot, lambda: _phone_rows_laid_out(screen))
+            await pilot.click("#options-phone-1-remove")
+            confirm = await _mounted(pilot, app, RemovePhoneScreen)
+            assert "Second iPhone" in " ".join(
+                str(widget.render()) for widget in confirm.query(Static)
+            )
+            await pilot.click("#phone-remove-cancel")
+            await _until(pilot, lambda: app.screen is screen)
+            await pilot.pause(0.1)
+            assert ("remove", _SECOND_ID) not in backend.device_calls
+            assert screen.query_one("#options-phone-1-remove", Button).disabled is False
+
+            await pilot.click("#options-phone-1-remove")
+            await _mounted(pilot, app, RemovePhoneScreen)
+            await pilot.click("#phone-remove-confirm")
+            await _until(pilot, lambda: ("remove", _SECOND_ID) in backend.device_calls)
+
+    asyncio.run(scenario())
+
+
+def test_phones_section_is_hidden_without_devices() -> None:
+    async def scenario() -> None:
+        app = _app(_OptionsBackend())
+        async with app.run_test(size=(120, 40)) as pilot:
+            screen = await _open(app, pilot)
+            assert screen.query_one("#options-group-phones").display is False
+
+    asyncio.run(scenario())

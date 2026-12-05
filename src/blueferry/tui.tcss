@@ -115,6 +115,10 @@ Screen {
     background: #2563eb;
 }
 
+#phone-filter {
+    margin: 0 1 1 1;
+}
+
 #thread-search {
     height: 3;
     margin: 0 1 1 1;
@@ -1023,6 +1027,15 @@ ModalScreen {
 }
 
 #plugin-install-dialog, #plugin-remove-dialog {
+    width: 80;
+}
+
+#options-phones-list .options-action Button {
+    min-width: 8;
+    margin-left: 1;
+}
+
+#phone-remove-dialog {
     width: 80;
 }
 

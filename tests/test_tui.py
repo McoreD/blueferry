@@ -6,12 +6,13 @@ from collections.abc import Coroutine
 from dataclasses import replace
 from typing import Any
 
-from textual.widgets import Input, ListView, OptionList, Static, TextArea
+from textual.widgets import Input, ListView, OptionList, Select, Static, TextArea
 
 from blueferry import tui as tui_module
 from blueferry.client import BackendError
 from blueferry.models import BackendStatus, Thread, ThreadMessage
 from blueferry.tui import (
+    _DEFAULT_PHONE_FILTER,
     BlueFerryApp,
     ConversationItem,
     DeleteConversationScreen,
@@ -71,13 +72,15 @@ class _Backend:
         self.group_participants = None
         self.contact_queries = []
         self.contacts = [("Son", "+15552222222"), ("Son", "son@icloud.com")]
+        self.device_calls: list[str | None] = []
 
     @staticmethod
     def status() -> BackendStatus:
         return BackendStatus(daemon=True, map=True, pbap=True, ancs=True)
 
-    def threads(self, limit: int = 1000) -> list[Thread]:
+    def threads(self, limit: int = 1000, device: str | None = None) -> list[Thread]:
         assert limit == 200
+        self.device_calls.append(device)
         return self.loaded
 
     def send_to_thread(self, key: str, body: str, *, confirm_group: bool = False, expected_group_token: str = "") -> str:
@@ -1271,5 +1274,93 @@ def test_textual_saved_members_never_send_the_draft_to_another_conversation() ->
             await app._roster_finished("group:participants:son|wife", True, "on my way")
             await pilot.pause(0.1)
             assert backend.sent == []
+
+    _run_headless(scenario())
+
+
+_DEFAULT_ID = "11111111-1111-4111-8111-111111111111"
+_SECOND_ID = "22222222-2222-4222-8222-222222222222"
+
+
+class _PhonesBackend(_Backend):
+    """Reports two phones and records the phone each snapshot asked for."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.device_calls = []
+
+    def status(self) -> BackendStatus:
+        return BackendStatus(
+            daemon=True, map=True, pbap=True, ancs=True,
+            default_device=_DEFAULT_ID,
+            devices=(
+                {"id": _DEFAULT_ID, "name": "Test iPhone", "default": True},
+                {"id": _SECOND_ID, "name": "Second iPhone", "default": False},
+            ),
+        )
+
+
+def test_state_asks_the_daemon_for_the_selected_phone() -> None:
+    backend = _PhonesBackend()
+    state = TuiState(backend)
+
+    state.refresh()
+    state.device = ""
+    state.refresh()
+    state.device = _SECOND_ID
+    state.refresh()
+
+    assert backend.device_calls == [None, "", _SECOND_ID]
+
+
+def test_phone_filter_offers_every_phone_and_reloads_the_list() -> None:
+    async def scenario() -> None:
+        backend = _PhonesBackend()
+        app = BlueFerryApp(TuiState(backend), monitor_factory=lambda: None)
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _wait_for_threads(app, pilot, 2)
+            select = app.query_one("#phone-filter", Select)
+            assert select.display is True
+
+            app._phone_filter_changed(Select.Changed(select, ""))
+            for _attempt in range(30):
+                if backend.device_calls and backend.device_calls[-1] == "":
+                    break
+                await pilot.pause(0.05)
+            assert app.state.device == ""
+            assert backend.device_calls[-1] == ""
+
+            app._phone_filter_changed(Select.Changed(select, _DEFAULT_PHONE_FILTER))
+            for _attempt in range(30):
+                if backend.device_calls[-1] is None:
+                    break
+                await pilot.pause(0.05)
+            assert app.state.device is None
+
+    _run_headless(scenario())
+
+
+def test_another_phones_conversation_shows_its_name() -> None:
+    async def scenario() -> None:
+        backend = _PhonesBackend()
+        backend.loaded = [
+            _thread("one", "Alice", "hello"),
+            replace(
+                _thread("two", "Bob", "hi"),
+                device=_SECOND_ID,
+                device_name="Second iPhone",
+            ),
+        ]
+        app = BlueFerryApp(TuiState(backend), monitor_factory=lambda: None)
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _wait_for_threads(app, pilot, 2)
+            details = [
+                widget.render().plain
+                for widget in app.query(".thread-detail")
+                if isinstance(widget, Static)
+            ]
+            assert any("Second iPhone" in text for text in details)
 
     _run_headless(scenario())

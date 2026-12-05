@@ -26,6 +26,7 @@ from textual.widgets import (
     ListItem,
     ListView,
     OptionList,
+    Select,
     Static,
     Switch,
     TabbedContent,
@@ -97,6 +98,9 @@ _REFRESH_SECONDS = 15.0
 _SIGNAL_PUMP_SECONDS = 0.2
 _NARROW_WIDTH = 82
 _MAX_INPUT = 4096
+# The sidebar phone filter's value for "the default phone". An empty string
+# asks the daemon for every phone and a profile id for one phone.
+_DEFAULT_PHONE_FILTER = "default-phone"
 
 
 class _TetherClient(Protocol):
@@ -203,6 +207,13 @@ class _Client(_TetherClient, Protocol):
 
     def set_notification_app_muted(self, app_id: str, muted: bool) -> bool: ...
 
+    # Settings > Phones (Messages1 device methods).
+    def set_default_device(self, device: str) -> dict: ...
+
+    def remove_device(self, device: str) -> dict: ...
+
+    def reconnect_device(self, device: str) -> str: ...
+
     def call_history(self, limit: int = 200) -> list[CallHistoryEntry]: ...
 
     def sync_call_history(self) -> int: ...
@@ -243,9 +254,11 @@ class TuiState(ConversationState):
     def __init__(self, client: _Client) -> None:
         super().__init__()
         self.client = client
+        # None asks for the default phone, "" for every phone, an id for one.
+        self.device: str | None = None
 
     def fetch_snapshot(self) -> ConversationSnapshot:
-        return fetch_conversation_snapshot(self.client, limit=200)
+        return fetch_conversation_snapshot(self.client, limit=200, device=self.device)
 
     def refresh(self) -> None:
         self.apply_snapshot(self.fetch_snapshot())
@@ -457,12 +470,14 @@ class _EventMonitor:
 
 
 class ConversationItem(ListItem):
-    def __init__(self, thread: Thread) -> None:
+    def __init__(self, thread: Thread, *, phone: str = "") -> None:
         self.thread_key = thread.key
         latest = thread.messages[-1] if thread.messages else None
         preview = _one_line(latest.body) if latest else "No messages yet"
         unread = thread.unread_count
         detail = f"{unread} unread" if unread else ("group" if thread.is_group else "direct")
+        if phone:
+            detail = f"{detail} · {_one_line(phone)}"
         avatar = Static(Text(_initials(thread.name), justify="center"), classes="avatar")
         star = "★ " if thread.starred else ""
         title = Static(
@@ -1188,6 +1203,12 @@ class BlueFerryApp(App[None]):
                 with Horizontal(id="sidebar-heading"):
                     yield Static("Conversations", id="sidebar-title")
                     yield Button("+", id="new-message", tooltip="New message")
+                yield Select(
+                    [(_("Default phone"), _DEFAULT_PHONE_FILTER)],
+                    id="phone-filter",
+                    allow_blank=False,
+                    value=_DEFAULT_PHONE_FILTER,
+                )
                 yield Input(placeholder="Search conversations  /", id="thread-search")
                 yield ListView(id="thread-list")
             with Vertical(id="conversation"):
@@ -1357,6 +1378,7 @@ class BlueFerryApp(App[None]):
         previous_selection = self.state.selected_key
         previous_error = self.state.error
         self.state.apply_snapshot(snapshot)
+        self._sync_phone_filter()
         if self._pending_open_handle and self.state.select_message(self._pending_open_handle):
             self._pending_open_handle = None
             self.query_one("#workspace").add_class("chat-open")
@@ -1409,6 +1431,50 @@ class BlueFerryApp(App[None]):
         self._update_notice()
         self._save_group_participants_worker(thread_key, list(recipients), then_send)
 
+    def _sync_phone_filter(self) -> None:
+        """Offer every phone the daemon reports; hide the filter for one."""
+        try:
+            select = self.query_one("#phone-filter", Select)
+        except NoMatches:
+            return
+        phones = list(self.state.status.devices)
+        select.display = len(phones) > 1
+        options: list[tuple[str | Text, str]] = [
+            (_("Default phone"), _DEFAULT_PHONE_FILTER),
+        ]
+        for phone in phones:
+            if phone.get("default") is True:
+                continue
+            label = str(phone.get("name") or phone.get("mac") or phone.get("id") or "")
+            # A Text label: the name comes from the iPhone, never markup.
+            options.append((Text(_one_line(label)), str(phone.get("id") or "")))
+        options.append((_("All phones"), ""))
+        value = _DEFAULT_PHONE_FILTER if self.state.device is None else self.state.device
+        if value not in {option for _label, option in options}:
+            # The phone went away: removed, or a daemon without phones.
+            self.state.device = None
+            value = _DEFAULT_PHONE_FILTER
+        with self.prevent(Select.Changed):
+            select.set_options(options)
+            select.value = value
+
+    @on(Select.Changed, "#phone-filter")
+    def _phone_filter_changed(self, event: Select.Changed) -> None:
+        value = str(event.value)
+        device = None if value == _DEFAULT_PHONE_FILTER else value
+        if device == self.state.device:
+            # Select announces its first value when it mounts; that is no
+            # choice, and a second load would cut the first render short.
+            return
+        self.state.device = device
+        self._load_data()
+
+    def _phone_label(self, thread: Thread) -> str:
+        """Another phone's name beside its conversations."""
+        if not thread.device_name or thread.device == self.state.status.default_device:
+            return ""
+        return thread.device_name
+
     def _filtered_threads(self) -> list[Thread]:
         query = self.query_one("#thread-search", Input).value.strip().casefold()
         if not query:
@@ -1435,7 +1501,10 @@ class BlueFerryApp(App[None]):
         visible = self._filtered_threads()
         await thread_list.clear()
         if visible:
-            await thread_list.extend(ConversationItem(thread) for thread in visible)
+            await thread_list.extend(
+                ConversationItem(thread, phone=self._phone_label(thread))
+                for thread in visible
+            )
             selected_index = next(
                 (
                     index

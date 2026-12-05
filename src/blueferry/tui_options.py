@@ -79,6 +79,13 @@ class OptionsClient(Protocol):
 
     def set_notification_app_muted(self, app_id: str, muted: bool) -> bool: ...
 
+    # Messages1.SetDefaultDevice / RemoveDevice / ReconnectDevice.
+    def set_default_device(self, device: str) -> dict: ...
+
+    def remove_device(self, device: str) -> dict: ...
+
+    def reconnect_device(self, device: str) -> str: ...
+
 
 @dataclass(frozen=True, slots=True)
 class Category:
@@ -403,6 +410,7 @@ class Group:
 
 
 GROUPS: tuple[Group, ...] = (
+    Group("phones", "phone", _("Phones"), ("row:phones",)),
     Group("connection", "phone", _("Connection Health"),
           ("row:service-state", "row:reconnect", "opt:profile_reset_auto")),
     Group("diagnostics", "phone", _("Diagnostics"), ("row:doctor",)),
@@ -430,6 +438,74 @@ GROUPS: tuple[Group, ...] = (
     Group("local-data", "security", _("Local Data"), ("row:storage",)),
     Group("about", "about", _("BlueFerry"), ("row:version", "row:service", "row:help")),
 )
+
+
+
+def _phone_name(phone: Mapping[str, Any]) -> str:
+    return _one_line(phone.get("name") or phone.get("mac") or phone.get("id") or "")
+
+
+class PhoneRow(Horizontal):
+    """One phone in Settings: its name, role and state, with its actions."""
+
+    def __init__(self, phone: Mapping[str, Any], index: int) -> None:
+        device = str(phone.get("id") or "")
+        role = _("default") if phone.get("default") is True else _("secondary")
+        state = _("connected") if phone.get("connected") is True else _("not connected")
+        super().__init__(
+            # A Text label: the name comes from the iPhone, never markup.
+            Static(Text(f"{_phone_name(phone)} · {role} · {state}"),
+                   classes="options-action-text"),
+            Button(_("Make default"), id=f"options-phone-{index}-default",
+                   classes="phone-action"),
+            Button(_("Reconnect"), id=f"options-phone-{index}-reconnect",
+                   classes="phone-action"),
+            Button(_("Remove"), id=f"options-phone-{index}-remove",
+                   classes="phone-action"),
+            classes="options-action",
+        )
+        self.phone_id = device
+        self.phone_name = _phone_name(phone)
+
+
+class RemovePhoneScreen(ModalScreen[bool]):
+    """Asks before a phone is removed: its bond and its local data go."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "cancel", _("Cancel"), show=False),
+    ]
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.phone_name = name
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="phone-remove-dialog", classes="dialog"):
+            yield Static(_("Remove Phone?"), classes="dialog-title")
+            yield Static(Text(self.phone_name, style="bold"))
+            yield Static(Text(_(
+                "Forgets the Bluetooth pairing and deletes this phone's local "
+                "messages, contacts and settings on this computer. Nothing is "
+                "deleted from the iPhone. The service restarts afterwards."
+            )), classes="dialog-copy")
+            with Horizontal(classes="dialog-actions"):
+                yield Button(_("Cancel"), id="phone-remove-cancel")
+                yield Button(_("Remove"), variant="error", id="phone-remove-confirm")
+
+    def on_mount(self) -> None:
+        self.query_one("#phone-remove-cancel", Button).focus()
+
+    @on(Button.Pressed, "#phone-remove-confirm")
+    def _confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#phone-remove-cancel")
+    def _cancel(self) -> None:
+        self.dismiss(False)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
 
 _POLICIES = (
     (_("All iPhone Notifications"), "all"),
@@ -541,6 +617,9 @@ class OptionsScreen(ModalScreen[None]):
         self._apps_failed = False
         self._apps_shown: tuple[str, ...] | None = None
         self._apps_tasks = TextualTaskRunner(self, group="options-apps")
+        # Phones: the ids last drawn, and each row button's action and phone.
+        self._phones_shown: tuple[str, ...] | None = None
+        self._phone_actions: dict[str, tuple[str, str, str]] = {}
         self._status_timer = TextualTimer(self, self.load_status)
         self._features_timer = TextualTimer(self, self.load_features)
 
@@ -647,6 +726,16 @@ class OptionsScreen(ModalScreen[None]):
                 yield Static(_("All keys of the terminal client"),
                              classes="options-action-text")
                 yield Button(_("Keyboard Shortcuts"), id="options-help")
+        elif name == "phones":
+            yield Static("", id="options-phones-hint", classes="options-caption")
+            yield Vertical(id="options-phones-list")
+            with Horizontal(classes="options-action"):
+                yield Static(
+                    _("Pairing runs in a terminal so the iPhone's passkey can be "
+                      "confirmed: blueferry pairing-complete <mac> --add"),
+                    classes="options-action-text",
+                )
+                yield Button(_("Add another iPhone"), id="options-add-phone")
 
     @property
     def restarting(self) -> bool:
@@ -713,6 +802,7 @@ class OptionsScreen(ModalScreen[None]):
                 )
         self._render_rows(values, daemon)
         self._render_apps(values, daemon)
+        self._render_phones(values, daemon)
         restart = self.query_one("#options-restart")
         restart.display = feature_view["restart_pending"] is True
         self.query_one("#options-restart-notice", Static).update(
@@ -781,6 +871,7 @@ class OptionsScreen(ModalScreen[None]):
         self._render_call_audio(values, daemon)
         self.query_one("#options-click-rules", Button).disabled = not daemon
         self.query_one("#options-sync-contacts", Button).disabled = not daemon
+        self.query_one("#options-add-phone", Button).disabled = not daemon
         storage = str(values.get("storage_policy") or "")
         storage_state = str(values.get("storage_state") or "")
         caption = _("Storage: {policy} ({state}). Change it with "
@@ -953,6 +1044,122 @@ class OptionsScreen(ModalScreen[None]):
             with self.prevent(Checkbox.Changed):
                 checkbox.value = self.muting[checkbox.app_id] if saving else row["muted"]
             checkbox.disabled = saving or not daemon or row["enabled"] is not True
+
+    # ---- phones -------------------------------------------------------------
+
+    def _render_phones(self, values: Values, daemon: bool) -> None:
+        group = self.query_one("#options-group-phones")
+        phones = [
+            phone for phone in values.get("devices") or ()
+            if isinstance(phone, Mapping)
+        ]
+        group.display = bool(phones)
+        if not phones:
+            return
+        ids = tuple(str(phone.get("id") or "") for phone in phones)
+        if ids != self._phones_shown:
+            self._phones_shown = ids
+
+            async def rebuild() -> None:
+                try:
+                    await self._rebuild_phones(phones)
+                except NoMatches:
+                    # Only while the screen closes; otherwise it is a bug.
+                    if not tearing_down(self):
+                        raise
+
+            # Textual's overloads infer Never for an async function.
+            self.run_worker(rebuild, group="options-phones-render", exclusive=True)  # type: ignore[arg-type]
+            return
+        self._apply_phones(phones, daemon)
+
+    async def _rebuild_phones(self, phones: list[Mapping[str, Any]]) -> None:
+        container = self.query_one("#options-phones-list", Vertical)
+        await container.remove_children()
+        widgets: list[PhoneRow] = []
+        self._phone_actions = {}
+        for index, phone in enumerate(phones):
+            row = PhoneRow(phone, index)
+            widgets.append(row)
+            for action in ("default", "reconnect", "remove"):
+                self._phone_actions[f"options-phone-{index}-{action}"] = (
+                    action, row.phone_id, row.phone_name,
+                )
+        if widgets:
+            await container.mount_all(widgets)
+        self._apply_phones(phones, (self.values or {}).get("daemon") is True)
+
+    def _apply_phones(self, phones: list[Mapping[str, Any]], daemon: bool) -> None:
+        # The rows mounted so far; a rebuild still running applies on its own.
+        by_id = {str(phone.get("id") or ""): phone for phone in phones}
+        for row in self.query(PhoneRow):
+            phone = by_id.get(row.phone_id)
+            if phone is None:
+                continue
+            for button in row.query(Button):
+                button.disabled = not daemon or (
+                    (button.id or "").endswith("-default") and phone.get("default") is True
+                )
+
+    @on(Button.Pressed, "#options-add-phone")
+    def add_phone_button(self, event: Button.Pressed) -> None:
+        self.query_one("#options-phones-hint", Static).update(Text(_(
+            "In a terminal run: blueferry pairing-complete <mac> --add "
+            "--interactive-agent, then reopen Settings."
+        )))
+
+    @on(Button.Pressed, ".phone-action")
+    def phone_action_button(self, event: Button.Pressed) -> None:
+        entry = self._phone_actions.get(event.button.id or "")
+        if entry is None:
+            return
+        action, device, name = entry
+        button = event.button
+        if action == "remove":
+            # Removing forgets the bond and deletes the phone's local data.
+            def answered(confirmed: bool | None) -> None:
+                if confirmed and not tearing_down(self):
+                    self._run_phone_action(button, action, device)
+
+            self.app.push_screen(RemovePhoneScreen(name), answered)
+            return
+        self._run_phone_action(button, action, device)
+
+    def _run_phone_action(self, button: Button, action: str, device: str) -> None:
+        button.disabled = True
+
+        def finished() -> None:
+            if not tearing_down(self):
+                button.disabled = False
+
+        if action == "default":
+            self._tasks.submit(
+                lambda: self.client.set_default_device(device),
+                lambda _result: self._phone_changed(_("Default phone changed")),
+                self._phone_failed, finished,
+            )
+        elif action == "reconnect":
+            self._tasks.submit(
+                lambda: self.client.reconnect_device(device),
+                lambda _result: self._phone_changed(_("Reconnect requested")),
+                self._phone_failed, finished,
+            )
+        else:
+            self._tasks.submit(
+                lambda: self.client.remove_device(device),
+                lambda _result: self._phone_changed(_("Phone removed")),
+                self._phone_failed, finished,
+            )
+
+    def _phone_changed(self, message: str) -> None:
+        self.app.notify(message, markup=False)
+        self.load_status()
+
+    def _phone_failed(self, message: str) -> None:
+        self.app.notify(
+            _("Phone change failed: {error}").format(error=_one_line(message)),
+            severity="error", markup=False,
+        )
 
     def _set_muted(self, app_id: str, muted: bool) -> None:
         if self.apps is None or app_id in self.muting:
