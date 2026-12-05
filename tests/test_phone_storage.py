@@ -274,3 +274,59 @@ def test_migration_keeps_the_legacy_store_when_a_link_fails(isolated_state, monk
     assert config.EVENTS_DB.read_text(encoding="utf-8") == "legacy"
     assert _sidecar(config.EVENTS_DB, "-journal").exists()
     assert not config.phone_events_db(_ID).exists()
+
+
+_SECOND = "33333333-3333-4333-8333-333333333333"
+
+
+def test_migration_never_moves_a_removed_phones_leftovers_to_the_next_default(isolated_state):
+    """Legacy files belong to the phone of the first start, not to a later default."""
+    config.ensure_dirs()
+    config.EVENTS_DB.write_text("first phone's messages", encoding="utf-8")
+    config.CALLS_DB.write_text("first phone's calls", encoding="utf-8")
+    # The first phone already had a call history, so the legacy one stays.
+    config.ensure_phone_dirs(_ID)
+    config.phone_calls_db(_ID).write_text("newer", encoding="utf-8")
+    assert config.migrate_legacy_storage(_ID) == (config.phone_events_db(_ID),)
+    # A second phone was added, then the first one removed.
+    config.ensure_phone_dirs(_SECOND)
+    config.phone_events_db(_SECOND).write_text("second phone", encoding="utf-8")
+    config.delete_phone_storage(_ID)
+
+    assert config.migrate_legacy_storage(_SECOND) == ()
+    assert config.CALLS_DB.read_text(encoding="utf-8") == "first phone's calls"
+    assert not config.phone_calls_db(_SECOND).exists()
+
+
+def test_migration_skips_an_install_that_already_has_another_phone(isolated_state):
+    """Without a record of the first start, another phone's folder means it is over."""
+    config.ensure_dirs()
+    config.CALLS_DB.write_text("someone's calls", encoding="utf-8")
+    config.ensure_phone_dirs(_SECOND)
+
+    assert config.migrate_legacy_storage(_ID) == ()
+    assert config.CALLS_DB.read_text(encoding="utf-8") == "someone's calls"
+    assert not config.phone_calls_db(_ID).exists()
+
+
+def test_migration_finishes_an_interrupted_move_after_a_phone_was_added(isolated_state):
+    config.ensure_dirs()
+    config.EVENTS_DB.write_text("legacy", encoding="utf-8")
+    config.CALLS_DB.write_text("legacy calls", encoding="utf-8")
+    real_link = os.link
+
+    def stop_at_calls(source, destination, **kwargs):
+        if str(destination).endswith("calls.sqlite"):
+            raise OSError(5, "interrupted")
+        return real_link(source, destination, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(config.os, "link", stop_at_calls)
+        assert config.migrate_legacy_storage(_ID) == (config.phone_events_db(_ID),)
+    assert config.CALLS_DB.exists()
+    # A second phone's folder appears before the next start.
+    config.ensure_phone_dirs(_SECOND)
+
+    assert config.migrate_legacy_storage(_ID) == (config.phone_calls_db(_ID),)
+    assert config.phone_calls_db(_ID).read_text(encoding="utf-8") == "legacy calls"
+    assert not config.CALLS_DB.exists()

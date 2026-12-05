@@ -143,3 +143,20 @@ def test_remove_restarts_the_service_when_the_bond_cannot_be_removed(calls, monk
     assert [e.mac for e in devices.load_registry()] == [
         "02:00:00:00:00:01", "02:00:00:00:00:02",
     ]
+
+
+def test_remove_refuses_a_phone_without_a_profile_id(calls, monkeypatch):
+    """Its stores are the legacy files; removing it would leave them behind."""
+    config.LOCAL_ENV_PATH.write_text(
+        "BLUEFERRY_MAC=02:00:00:00:00:01\nBLUEFERRY_ADAPTER=hci0\n", encoding="utf-8",
+    )
+    # The local.env lock was busy, so no profile id could be saved yet.
+    monkeypatch.setattr(config, "current_profile_id", lambda _mac: None)
+    before = config.LOCAL_ENV_PATH.read_text(encoding="utf-8")
+
+    result = CliRunner().invoke(cli.app, ["devices", "remove", "02:00:00:00:00:01"])
+
+    assert result.exit_code == 2
+    assert "no profile id" in result.output
+    assert calls == []
+    assert config.LOCAL_ENV_PATH.read_text(encoding="utf-8") == before

@@ -267,6 +267,23 @@ def add_device(
     return saved[-1]
 
 
+NO_PROFILE_ID_TO_REMOVE = (
+    "this phone has no profile id yet, so its stored data could not be erased; "
+    "restart BlueFerry and try again"
+)
+
+
+def check_removable(entry: DeviceEntry) -> None:
+    """Refuse a phone whose stored data a removal could not erase.
+
+    A phone without a profile id keeps the legacy files, which belong to
+    whichever phone is the default; removing it would leave its messages,
+    contacts and calls behind.
+    """
+    if not entry.profile_id:
+        raise RegistryError(NO_PROFILE_ID_TO_REMOVE)
+
+
 def remove_device(identifier: str, *, path: Path | None = None) -> DeviceEntry:
     """Drop one phone and return it; a removed default promotes the next phone."""
     target = path or config.LOCAL_ENV_PATH
@@ -277,6 +294,7 @@ def remove_device(identifier: str, *, path: Path | None = None) -> DeviceEntry:
             removed = find_entry(entries, identifier)
             if removed is None:
                 raise RegistryError("no such phone")
+            check_removable(removed)
             _save(target, values, [entry for entry in entries if entry is not removed])
     except RegistryError:
         raise

@@ -396,3 +396,21 @@ def test_registry_writers_refuse_an_unreadable_file(tmp_path):
     with pytest.raises(devices.RegistryError, match="could not read"):
         devices.add_device("02:00:00:00:00:02", adapter="hci0", path=path)
     assert path.read_bytes() == before
+
+
+def test_remove_device_refuses_a_phone_without_a_profile_id(tmp_path):
+    """Its stores are the legacy files, which no removal can erase."""
+    path = tmp_path / "local.env"
+    _saved(
+        path,
+        "BLUEFERRY_MAC=02:00:00:00:00:01",
+        "BLUEFERRY_ADAPTER=hci0",
+        f"{devices.EXTRA_DEVICES_KEY}=" + json.dumps([
+            {"mac": "02:00:00:00:00:02", "profile_id": _SECOND_ID, "adapter": "hci0"},
+        ]),
+    )
+    before = path.read_text(encoding="utf-8")
+
+    with pytest.raises(devices.RegistryError, match="no profile id"):
+        devices.remove_device("02:00:00:00:00:01", path=path)
+    assert path.read_text(encoding="utf-8") == before

@@ -2161,6 +2161,10 @@ class Daemon:
         entry = devices.find_entry(self._entries, identifier)
         if entry is None:
             raise NotFoundError("unknown phone")
+        try:
+            devices.check_removable(entry)
+        except devices.RegistryError as error:
+            raise InvalidArgumentsError(str(error)) from error
         link = self._link_for(identifier)
         # From here the bond and the registry change under the target check.
         self._registry_change_pending = True

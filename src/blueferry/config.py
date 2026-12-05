@@ -754,14 +754,59 @@ def _migrate_legacy_store(legacy: Path, target: Path) -> list[Path]:
     return [new for _old, new in present]
 
 
+# Names the phone the legacy stores were given to on the first start with a
+# phone. Not a profile id, so no phone directory can have this name.
+_LEGACY_OWNER_NAME = ".legacy-owner"
+
+
+def _legacy_owner_path() -> Path:
+    return STATE_DIR / PHONES_DIR_NAME / _LEGACY_OWNER_NAME
+
+
+def _claim_legacy_stores(profile_id: str) -> bool:
+    """Whether the legacy stores belong to `profile_id`'s phone.
+
+    The first start with a phone records that phone as their owner, and only
+    that phone ever takes them, so an interrupted move can still finish. A
+    later default, say after the first phone was removed, must not take what
+    that phone left behind. An install whose phone directories predate the
+    record counts as claimed by nobody once another phone has a directory.
+    Call it while holding the phones lock.
+    """
+    record = _legacy_owner_path()
+    try:
+        owner = read_private_text(record, maximum_bytes=256).strip()
+    except FileNotFoundError:
+        owner = None
+    except (OSError, UnicodeError, ValueError) as error:
+        log.warning("not moving the legacy stores: their owner record is unreadable: %s", error)
+        return False
+    if owner is not None:
+        if owner != profile_id:
+            log.info("not moving the legacy stores: they belong to another phone")
+            return False
+        return True
+    others = [
+        child.name for child in record.parent.iterdir()
+        if child.name != profile_id and not child.name.startswith(".")
+    ]
+    if others:
+        log.warning("not moving the legacy stores: another phone already has a directory")
+        return False
+    atomic_write_private_text(record, profile_id + "\n", maximum_bytes=256)
+    return True
+
+
 def migrate_legacy_storage(profile_id: str) -> tuple[Path, ...]:
     """Move the legacy single-phone stores into one phone's directory.
 
-    Only for a phone that was paired before per-phone directories existed.
-    Each database moves together with its SQLite journal files. A legacy file
-    whose target already exists is left in place and logged, so a later run
-    never overwrites newer data. The shared settings document is not moved.
-    Call it before any store is opened. Returns the paths that were moved.
+    Only for a phone that was paired before per-phone directories existed,
+    and only for the default phone of the first start with a phone; see
+    `_claim_legacy_stores`. Each database moves together with its SQLite
+    journal files. A legacy file whose target already exists is left in place
+    and logged, so a later run never overwrites newer data. The shared
+    settings document is not moved. Call it before any store is opened.
+    Returns the paths that were moved.
     """
     if not profile_id:
         return ()
@@ -771,6 +816,8 @@ def migrate_legacy_storage(profile_id: str) -> tuple[Path, ...]:
     moved: list[Path] = []
     # Two processes starting together must not interleave their moves.
     with private_file_lock(STATE_DIR / PHONES_DIR_NAME):
+        if not _claim_legacy_stores(profile_id):
+            return ()
         for legacy in (EVENTS_DB, CONTACTS_DB, CALLS_DB):
             moved.extend(_migrate_legacy_store(legacy, directory / legacy.name))
     return tuple(moved)

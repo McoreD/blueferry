@@ -87,6 +87,11 @@ def remove_device(mac: str) -> None:
     if entry is None:
         _fail("no such phone")
         return
+    try:
+        devices.check_removable(entry)
+    except devices.RegistryError as error:
+        _fail(str(error))
+        return
     removed: tuple[object, ...] = ()
     try:
         # The same lock forget_device() holds, so a pairing helper or the

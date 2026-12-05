@@ -1496,3 +1496,24 @@ def test_the_router_publishes_every_phone(make_daemon, monkeypatch):
     assert isinstance(router, daemon_mod.DeviceOperations)
     assert all(link.operations is not None for link in instance._links)
     assert router.list_devices()[1]["id"] == _SECOND_ID
+
+
+def test_remove_device_refuses_a_phone_without_a_profile_id(make_daemon, monkeypatch):
+    """Its stores are the legacy files; removing it would leave them behind."""
+    legacy = (
+        devices.DeviceEntry(_DEFAULT_MAC, "", "hci0", True),
+        _entries()[1],
+    )
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", lambda: legacy)
+    instance = make_daemon()
+    monkeypatch.setattr(instance._default, "stop", lambda: pytest.fail("link stopped"))
+    monkeypatch.setattr(
+        daemon_mod, "remove_bond", lambda *args, **kwargs: pytest.fail("bond removed"),
+    )
+    monkeypatch.setattr(instance.obex_worker, "submit", lambda *args, **kwargs: pytest.fail())
+
+    with pytest.raises(daemon_mod.InvalidArgumentsError, match="no profile id"):
+        instance._remove_device_async(_DEFAULT_MAC, pytest.fail, pytest.fail)
+    with pytest.raises(daemon_mod.InvalidArgumentsError, match="no profile id"):
+        instance._remove_device(_DEFAULT_MAC)
+    assert instance._registry_change_pending is False
