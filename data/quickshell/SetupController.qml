@@ -50,6 +50,8 @@ QtObject {
   property string adapterName: ""
   property var adapters: []
   property var pendingReplacement: null
+  // Pairing a second phone: the saved phone stays paired and configured.
+  property bool addingPhone: false
 
   readonly property bool scanning: pending.devices !== undefined
   readonly property bool pairing: pending.pair !== undefined
@@ -129,6 +131,19 @@ QtObject {
     request("devices", command, false, {adapter: adapterName, scan: scan === true})
   }
 
+  function beginAddPhone() {
+    if (changingPhone || activating) return
+    addingPhone = true
+    pairingStatus = "Select the other iPhone, then pair. The saved phone stays paired."
+    loadCompatibility(adapterName)
+  }
+
+  function cancelAddPhone() {
+    if (changingPhone) return
+    addingPhone = false
+    pairingStatus = ""
+  }
+
   function cancelScan() {
     cancel("devices")
     pairingStatus = "Scan cancelled. You can scan again."
@@ -151,6 +166,11 @@ QtObject {
     if (adapter) command.push("--adapter", adapter)
     if (!notificationsSupported || compatibilityModeOverride) command.push("--compatibility-mode")
     if (explicitPairing) command.push("--explicit-pairing")
+    if (addingPhone) {
+      command.push("--add")
+      beginPairing(command, adapter)
+      return
+    }
     if (!device.paired && targetSaved) {
       command.push("--replace-saved-mac", configuredMac)
       pendingReplacement = {command: command, adapter: adapter}
@@ -323,18 +343,27 @@ QtObject {
         loadCompatibility(adapterName)
       } else if (kind === "pair") {
         if (data.ok !== true || !data.device || !data.device.mac) throw new Error("Invalid pairing result")
-        configured = true
-        targetSaved = true
-        targetBonded = true
-        bondStateKnown = true
-        configuredMac = String(data.device.mac)
-        configuredAdapter = data.device.adapter_path
-          ? String(data.device.adapter_path).split("/").pop() : active.context.adapter
-        ancsEnabled = data.ancs_enabled !== false
-        pairingIssueReport = String(data.quirks_report || data.report_path || "")
-        pairingStatus = "Paired. Enable Show Message Notifications and Sync Contacts on the iPhone."
-        loadDevices(false)
-        reloadRequested()
+        if (addingPhone) {
+          addingPhone = false
+          pairingIssueReport = String(data.quirks_report || data.report_path || "")
+          pairingStatus = "Added " + String(data.device.name || data.device.mac)
+            + ". Enable Show Message Notifications and Sync Contacts on that iPhone."
+          loadDevices(false)
+          reloadRequested()
+        } else {
+          configured = true
+          targetSaved = true
+          targetBonded = true
+          bondStateKnown = true
+          configuredMac = String(data.device.mac)
+          configuredAdapter = data.device.adapter_path
+            ? String(data.device.adapter_path).split("/").pop() : active.context.adapter
+          ancsEnabled = data.ancs_enabled !== false
+          pairingIssueReport = String(data.quirks_report || data.report_path || "")
+          pairingStatus = "Paired. Enable Show Message Notifications and Sync Contacts on the iPhone."
+          loadDevices(false)
+          reloadRequested()
+        }
       } else if (kind === "forget") {
         if (data.ok !== true) throw new Error("Unpairing did not complete")
         configured = targetSaved = targetBonded = false

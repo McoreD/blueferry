@@ -1945,3 +1945,91 @@ def test_bridge_rejects_malformed_plugin_actions() -> None:
     with pytest.raises(RequestError):
         bridge.dispatch("plugin_action", {"plugin_id": "io.example.ls", "item_id": 3,
                                           "action_id": "ping"})
+
+
+_DEFAULT_ID = "11111111-1111-4111-8111-111111111111"
+_SECOND_ID = "22222222-2222-4222-8222-222222222222"
+
+
+def test_bridge_threads_take_an_optional_phone():
+    calls = []
+
+    class Client(FakeClient):
+        def threads(self, limit=200, device=None):
+            calls.append((limit, device))
+            return []
+
+    bridge = QuickshellBridge(Client())
+
+    assert bridge.dispatch("threads", {}) == []
+    assert bridge.dispatch("threads", {"limit": 50, "device": ""}) == []
+    assert bridge.dispatch("threads", {"device": _SECOND_ID}) == []
+    assert calls == [(200, None), (50, ""), (200, _SECOND_ID)]
+
+
+def test_bridge_rejects_a_phone_that_is_not_a_string():
+    bridge = QuickshellBridge(FakeClient())
+
+    with pytest.raises(RequestError, match="device must be a string"):
+        bridge.dispatch("threads", {"device": 7})
+
+
+def test_bridge_scopes_contacts_and_search_to_a_phone():
+    class Client(ContactsClient):
+        def find_contacts(self, query, device=None):
+            self.calls.append(("contacts", query, device))
+            return [("Alice", "+15551234567")]
+
+        def contact_cards(self, offset=0, limit=150, query="", device=None):
+            self.calls.append(("contact_cards", offset, query, device))
+            return {"contacts": [], "total": 0, "offset": offset, "query": query}
+
+        def search(self, query, limit=20, device=None):
+            self.calls.append(("search", query, device))
+            return {"query": query}
+
+    client = Client()
+    bridge = QuickshellBridge(client)  # type: ignore[arg-type]
+
+    bridge.dispatch("contacts", {"query": "al", "device": _SECOND_ID})
+    bridge.dispatch("contact_cards", {"query": "al", "offset": 0, "device": ""})
+    bridge.dispatch("search", {"query": "alice", "device": _SECOND_ID})
+    bridge.dispatch("search", {"query": "alice"})
+
+    assert client.calls == [
+        ("contacts", "al", _SECOND_ID),
+        ("contact_cards", 0, "al", ""),
+        ("search", "alice", _SECOND_ID),
+        ("search", "alice", None),
+    ]
+
+
+def test_bridge_exposes_phone_management():
+    calls = []
+
+    class Client(FakeClient):
+        def devices(self):
+            calls.append(("devices",))
+            return [{"id": _DEFAULT_ID, "default": True}]
+
+        def set_default_device(self, device):
+            calls.append(("set", device))
+            return {"id": device}
+
+        def remove_device(self, device):
+            calls.append(("remove", device))
+            return {"id": device}
+
+        def reconnect_device(self, device):
+            calls.append(("reconnect", device))
+            return "paging"
+
+    bridge = QuickshellBridge(Client())
+
+    assert bridge.dispatch("devices", {}) == [{"id": _DEFAULT_ID, "default": True}]
+    assert bridge.dispatch("set_default_device", {"device": _SECOND_ID}) == {"id": _SECOND_ID}
+    assert bridge.dispatch("remove_device", {"device": _SECOND_ID}) == {"id": _SECOND_ID}
+    assert bridge.dispatch("reconnect_device", {"device": _SECOND_ID}) == "paging"
+    assert calls == [
+        ("devices",), ("set", _SECOND_ID), ("remove", _SECOND_ID), ("reconnect", _SECOND_ID),
+    ]

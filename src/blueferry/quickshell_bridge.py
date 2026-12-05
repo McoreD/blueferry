@@ -92,6 +92,28 @@ def _text(args: Mapping[str, Any], name: str) -> str:
     return value
 
 
+def _device(args: Mapping[str, Any]) -> str | None:
+    """The phone a request is scoped to; None means the default phone.
+
+    An absent key keeps the single-phone call, an empty string asks for every
+    phone and a profile id for one phone.
+    """
+    if "device" not in args:
+        return None
+    value = args.get("device")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise RequestError("device must be a string")
+    return value.strip()
+
+
+def _scoped(device: str | None) -> dict[str, str]:
+    """The ``device`` keyword for a client call, only when one was asked for,
+    so a client written before multiple phones keeps answering."""
+    return {} if device is None else {"device": device}
+
+
 def _texts(args: Mapping[str, Any], name: str) -> list[str]:
     value = args.get(name)
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
@@ -769,11 +791,18 @@ class QuickshellBridge:
             limit = args.get("limit", 200)
             if isinstance(limit, bool) or not isinstance(limit, int):
                 raise RequestError("limit must be an integer")
-            return [thread.to_dict() for thread in self.client.threads(limit)]
+            device = _device(args)
+            return [
+                thread.to_dict()
+                for thread in self.client.threads(limit, **_scoped(device))
+            ]
         if method == "contacts":
+            device = _device(args)
             return [
                 {"name": name, "address": address}
-                for name, address in self.client.find_contacts(_text(args, "query"))
+                for name, address in self.client.find_contacts(
+                    _text(args, "query"), **_scoped(device)
+                )
             ]
         if method == "contact_photo":
             address = _text(args, "address")
@@ -904,8 +933,11 @@ class QuickshellBridge:
             offset = _index(args, "offset")
             if offset < 0:
                 raise RequestError("offset must not be negative")
+            device = _device(args)
             return contact_cards_reply(
-                self.client.contact_cards(offset, CONTACT_PAGE, _text(args, "query")),
+                self.client.contact_cards(
+                    offset, CONTACT_PAGE, _text(args, "query"), **_scoped(device)
+                ),
             )
         if method == "contact_card":
             try:
@@ -918,8 +950,9 @@ class QuickshellBridge:
             query = _text(args, "query")
             if not search_view.should_search(query):
                 return search_reply({"query": query})
+            device = _device(args)
             try:
-                payload = self.client.search(query, SEARCH_LIMIT)
+                payload = self.client.search(query, SEARCH_LIMIT, **_scoped(device))
             except BackendError as error:
                 name, _message = _dbus_error(error)
                 if name.endswith(".NotReady"):
@@ -945,6 +978,14 @@ class QuickshellBridge:
             return self._plugin_action(
                 _text(args, "plugin_id"), _text(args, "item_id"), _text(args, "action_id"),
             )
+        if method == "devices":
+            return self.client.devices()
+        if method == "set_default_device":
+            return self.client.set_default_device(_text(args, "device"))
+        if method == "remove_device":
+            return self.client.remove_device(_text(args, "device"))
+        if method == "reconnect_device":
+            return str(self.client.reconnect_device(_text(args, "device")))
         if method in _TETHER_METHODS:
             return self._tether(method, args)
         raise RequestError(f"unsupported method: {method}")

@@ -70,6 +70,8 @@ ShellRoot {
   property var featurePending: ({})
   property bool restartBusy: false
   property bool reconnectBusy: false
+  // A Make default, Remove or Reconnect request for a phone is running.
+  property bool phonesBusy: false
   property bool syncContactsBusy: false
   property string contactsSyncNotice: ""
   property var doctor: ({})
@@ -124,6 +126,36 @@ ShellRoot {
   readonly property bool searchSupported:
     typeof root.backendStatus.search_result_limit === "number"
     && root.backendStatus.search_result_limit > 0
+  // "default" keeps the daemon's default phone, "" asks for every phone and
+  // a profile id for one phone.
+  property string phoneFilter: "default"
+  readonly property var phones: root.backendStatus.devices
+    && root.backendStatus.devices.length !== undefined
+    ? Array.prototype.slice.call(root.backendStatus.devices) : []
+  readonly property bool phoneFilterShown: root.phones.length > 1
+  readonly property var phoneFilterOptions: {
+    const options = [{label: "Default phone", value: "default"}]
+    for (let index = 0; index < root.phones.length; ++index) {
+      const phone = root.phones[index]
+      if (!phone || phone.default === true) continue
+      options.push({
+        label: String(phone.name || phone.mac || phone.id || ""),
+        value: String(phone.id || "")
+      })
+    }
+    options.push({label: "All phones", value: ""})
+    return options
+  }
+  // The chosen phone went away (removed): show the default phone again. A
+  // status that could not be read lists no phones and keeps the choice.
+  onPhoneFilterOptionsChanged: {
+    if (root.phones.length === 0
+        || root.phoneFilterOptions.some(option => option.value === root.phoneFilter)) return
+    root.phoneFilter = "default"
+    root.selectedThreadKey = ""
+    root.threadsRequestId = 0
+    root.reload()
+  }
 
   ConversationLogic { id: conversationLogic }
 
@@ -146,7 +178,9 @@ ShellRoot {
   function reload() {
     if (!setupController.configured) return
     if (!threadsBusy) {
-      threadsRequestId = backendBridge.request("threads", {limit: 200})
+      threadsRequestId = backendBridge.request("threads",
+        root.phoneFilter === "default"
+          ? {limit: 200} : {limit: 200, device: root.phoneFilter})
     }
     if (!statusBusy) {
       statusBusy = true
@@ -765,6 +799,15 @@ ShellRoot {
         if (typeof result === "object" && result !== null && result.error)
           root.errorText = String(result.error)
         root.reload()
+      } else if (method === "set_default_device" || method === "remove_device") {
+        // The service restarts itself after answering: read it again once
+        // the restarted one is likely to answer.
+        root.phonesBusy = false
+        root.reload()
+        restartFollowUp.restart()
+      } else if (method === "reconnect_device") {
+        root.phonesBusy = false
+        root.reload()
       } else if (method === "sync_contacts") {
         root.syncContactsBusy = false
         root.contactsSyncNotice = typeof result === "object" && result !== null
@@ -949,6 +992,11 @@ ShellRoot {
       } else if (method === "reconnect_phone") {
         root.reconnectBusy = false
         root.errorText = message || "The reconnect request failed."
+      } else if (method === "set_default_device" || method === "remove_device"
+                 || method === "reconnect_device") {
+        root.phonesBusy = false
+        root.errorText = "Phone change failed: " + (message || "BlueFerry is unavailable")
+        root.reload()
       } else if (method === "sync_contacts") {
         root.syncContactsBusy = false
         root.contactsSyncNotice = ""
@@ -1298,6 +1346,28 @@ ShellRoot {
                 }
               }
 
+              FerryComboBox {
+                id: phoneFilterCombo
+                objectName: "phoneFilter"
+                ferryTheme: theme
+                Layout.fillWidth: true
+                visible: root.phoneFilterShown
+                model: root.phoneFilterOptions
+                textRole: "label"
+                Accessible.name: "Phone"
+                currentIndex: root.phoneFilterOptions.findIndex(
+                  option => option.value === root.phoneFilter)
+                onActivated: {
+                  const option = root.phoneFilterOptions[currentIndex]
+                  if (!option || option.value === root.phoneFilter) return
+                  root.phoneFilter = option.value
+                  root.selectedThreadKey = ""
+                  // An answer still on its way is for the old phone.
+                  root.threadsRequestId = 0
+                  root.reload()
+                }
+              }
+
               ListView {
                 id: threadList
                 Layout.fillWidth: true
@@ -1371,6 +1441,7 @@ ShellRoot {
                         width: parent.width
                         thread: threadDelegate.modelData
                         ferryTheme: theme
+                        defaultDevice: String(root.backendStatus.default_device || "")
                       }
                     }
                     Text {
@@ -1759,6 +1830,7 @@ ShellRoot {
                   batteryWarning: root.batteryWarning.busy,
                   mirrorRemovals: root.mirrorRemovals.busy,
                   reconnect: root.reconnectBusy,
+                  phones: root.phonesBusy,
                   syncContacts: root.syncContactsBusy,
                   features: Object.keys(root.featurePending).length > 0,
                   restart: root.restartBusy,
@@ -1772,6 +1844,12 @@ ShellRoot {
           onCloseRequested: root.phoneSettingsVisible = false
           onPairingIssueRequested: pairingIssuePopup.open()
           onStorageResetRequested: if (storageResetPopup.offered) storageResetPopup.open()
+          onPhoneRemovalRequested: (device, name) => {
+            if (root.phonesBusy || device === "") return
+            removePhonePopup.device = device
+            removePhonePopup.phoneName = name
+            removePhonePopup.open()
+          }
           onErrorRequested: message => root.errorText = message
           onReloadRequested: root.reload()
           onOperationRequested: (method, args) => {
@@ -1781,6 +1859,11 @@ ShellRoot {
             if (method === "set_phone_battery_warning") root.batteryWarning.request(args.enabled)
             if (method === "set_mirror_notification_removals") root.mirrorRemovals.request(args.enabled)
             if (method === "reconnect_phone") root.reconnectBusy = true
+            if (method === "set_default_device" || method === "remove_device"
+                || method === "reconnect_device") {
+              if (root.phonesBusy) return
+              root.phonesBusy = true
+            }
             if (method === "sync_contacts") {
               root.contactsSyncNotice = ""
               root.syncContactsBusy = true
@@ -1940,6 +2023,78 @@ ShellRoot {
               onClicked: {
                 pairingIssuePopup.close()
                 setupController.openPairingIssue()
+              }
+            }
+          }
+        }
+      }
+
+      Popup {
+        id: removePhonePopup
+        objectName: "removePhonePopup"
+        // The phone this confirmation is for; nothing is removed without it.
+        property string device: ""
+        property string phoneName: ""
+        onClosed: {
+          device = ""
+          phoneName = ""
+        }
+        parent: applicationSurface
+        x: Math.max(0, (applicationSurface.width - width) / 2)
+        y: Math.max(0, (applicationSurface.height - height) / 2)
+        width: Math.min(theme.scaled(440), applicationSurface.width - theme.scaled(24))
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: theme.scaled(18)
+
+        background: Rectangle {
+          color: theme.windowSurface
+          border.color: theme.divider
+          radius: theme.panelRadius
+        }
+
+        Overlay.modal: Rectangle {
+          color: Qt.rgba(theme.windowSurface.r, theme.windowSurface.g,
+                         theme.windowSurface.b, 0.72)
+        }
+
+        contentItem: ColumnLayout {
+          spacing: theme.scaled(12)
+          FerryLabel {
+            ferryTheme: theme
+            Layout.fillWidth: true
+            elide: Text.ElideRight
+            textFormat: Text.PlainText
+            text: "Remove " + (removePhonePopup.phoneName || "this phone") + "?"
+            font.bold: true
+            font.pixelSize: theme.headingSize
+          }
+          FerryLabel {
+            ferryTheme: theme
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: "This forgets the Bluetooth pairing and deletes this phone's local messages, contacts and settings on this computer. Nothing is deleted from the iPhone. The BlueFerry service restarts afterwards."
+          }
+          RowLayout {
+            Layout.alignment: Qt.AlignRight
+            FerryButton {
+              objectName: "removePhoneCancelButton"
+              ferryTheme: theme
+              text: "Cancel"
+              onClicked: removePhonePopup.close()
+            }
+            FerryButton {
+              objectName: "removePhoneConfirmButton"
+              ferryTheme: theme
+              text: "Remove"
+              highlighted: true
+              enabled: removePhonePopup.device !== "" && !root.phonesBusy
+              onClicked: {
+                const device = removePhonePopup.device
+                removePhonePopup.close()
+                root.phonesBusy = true
+                backendBridge.request("remove_device", {device: device})
               }
             }
           }

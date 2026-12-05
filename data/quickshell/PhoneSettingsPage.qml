@@ -42,6 +42,9 @@ Rectangle {
   readonly property bool featuresAllowed: root.setup.configured
     && root.status.daemon === true && !root.busy.features
   readonly property var knownFeatures: ["show_notification_content", "mark_read_on_dismiss", "notification_history"]
+  readonly property var phoneRows: root.status.devices
+    && root.status.devices.length !== undefined
+    ? Array.prototype.slice.call(root.status.devices) : []
   readonly property var theme: ferryTheme
   readonly property var connectionStatus: root.setup.pairing
     ? root.setup.pairingTransports : root.status
@@ -50,6 +53,8 @@ Rectangle {
   signal closeRequested
   signal pairingIssueRequested
   signal storageResetRequested
+  // shell.qml asks before a phone is removed: its bond and local data go.
+  signal phoneRemovalRequested(string device, string name)
   signal operationRequested(string method, var args)
   signal errorRequested(string message)
   signal reloadRequested
@@ -223,7 +228,7 @@ Rectangle {
         }
         FerryButton {
           ferryTheme: root.theme
-          visible: !root.setup.configured
+          visible: !root.setup.configured || root.setup.addingPhone
           objectName: "scanButton"
           text: root.setup.scanning ? "Cancel scan" : "Scan for iPhone"
           enabled: root.setup.compatibilityLoaded && !root.setup.changingPhone && !root.setup.activating
@@ -233,7 +238,7 @@ Rectangle {
           id: pairingDeviceCombo
           ferryTheme: root.theme
           objectName: "phoneSelector"
-          visible: !root.setup.configured
+          visible: !root.setup.configured || root.setup.addingPhone
           Layout.fillWidth: true
           model: root.setup.pairingDevices
           textRole: "label"
@@ -243,7 +248,7 @@ Rectangle {
         FerryCheckBox {
           id: compatibilityMode
           ferryTheme: root.theme
-          visible: !root.setup.configured
+          visible: !root.setup.configured || root.setup.addingPhone
           text: "Compatibility pairing for iOS 18 or earlier"
           checked: root.setup.compatibilityLoaded && (!root.setup.notificationsSupported || root.setup.compatibilityModeOverride)
           enabled: root.setup.compatibilityLoaded && root.setup.notificationsSupported && !root.setup.pairing
@@ -253,7 +258,7 @@ Rectangle {
           id: explicitPairing
           objectName: "explicitPairingCheckBox"
           ferryTheme: root.theme
-          visible: !root.setup.configured
+          visible: !root.setup.configured || root.setup.addingPhone
           text: "Use explicit Bluetooth pairing"
           checked: root.setup.explicitPairing
           enabled: root.setup.compatibilityLoaded && !root.setup.pairing
@@ -268,7 +273,7 @@ Rectangle {
         }
         FerryButton {
           ferryTheme: root.theme
-          visible: !root.setup.configured
+          visible: !root.setup.configured || root.setup.addingPhone
           text: root.setup.pairing ? "Pairing…" : root.setup.selectedPairingDevice() && root.setup.selectedPairingDevice().paired ? "Use existing pairing" : "Pair selected iPhone"
           objectName: "pairPhoneButton"
           enabled: root.setup.canPair
@@ -329,6 +334,64 @@ Rectangle {
               root.setup.forgetPhone();
             }
           }
+        }
+        FerrySectionLabel {
+          ferryTheme: root.theme
+          objectName: "phonesHeading"
+          text: "Phones"
+          visible: root.phoneRows.length > 0
+        }
+        Repeater {
+          objectName: "phoneRows"
+          model: root.phoneRows
+          delegate: RowLayout {
+            id: phoneRow
+            required property var modelData
+            required property int index
+            readonly property var row: phoneRow.modelData || ({})
+            readonly property string phoneName: String(phoneRow.row.name || phoneRow.row.mac || phoneRow.row.id || "")
+            Layout.fillWidth: true
+            spacing: root.theme.scaled(6)
+            FerryLabel {
+              ferryTheme: root.theme
+              Layout.fillWidth: true
+              elide: Text.ElideRight
+              textFormat: Text.PlainText
+              text: phoneRow.phoneName
+                + (phoneRow.row.default === true ? " · default" : " · secondary")
+                + (phoneRow.row.connected === true ? " · connected" : " · not connected")
+            }
+            FerryButton {
+              ferryTheme: root.theme
+              objectName: "phoneMakeDefault" + phoneRow.index
+              text: "Make default"
+              enabled: root.setup.configured && phoneRow.row.default !== true
+                && !root.busy.phones
+              onClicked: {
+                root.operationRequested("set_default_device", {
+                  device: String(phoneRow.row.id || "")
+                });
+              }
+            }
+            FerryButton {
+              ferryTheme: root.theme
+              objectName: "phoneRemove" + phoneRow.index
+              text: "Remove"
+              enabled: root.setup.configured && !root.busy.phones
+              onClicked: {
+                root.phoneRemovalRequested(String(phoneRow.row.id || ""), phoneRow.phoneName);
+              }
+            }
+          }
+        }
+        FerryButton {
+          ferryTheme: root.theme
+          objectName: "addPhoneButton"
+          text: root.setup.addingPhone ? "Cancel adding" : "Add another iPhone"
+          visible: root.setup.configured
+          enabled: !root.setup.changingPhone
+          onClicked: root.setup.addingPhone ? root.setup.cancelAddPhone()
+                                            : root.setup.beginAddPhone()
         }
         FerrySectionLabel {
           ferryTheme: root.theme
