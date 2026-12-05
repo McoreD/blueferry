@@ -15,6 +15,7 @@ from blueferry.cli_call_history import call_history_app
 from blueferry.cli_calls import calls_app, phone_status
 from blueferry.cli_common import setup_logging as _setup_logging
 from blueferry.cli_contacts import contact_photos_app, contacts_app, contacts_photo
+from blueferry.cli_devices import devices_app
 from blueferry.cli_features import features_app
 from blueferry.cli_media import media
 from blueferry.cli_messages import sms_list, sms_send
@@ -809,6 +810,7 @@ app.command("sms-list")(sms_list)
 app.command("sms-send")(sms_send)
 app.add_typer(contact_photos_app, name="contact-photos")
 app.add_typer(contacts_app, name="contacts")
+app.add_typer(devices_app, name="devices")
 app.command("search")(search)
 app.add_typer(proximity_app, name="proximity-lock")
 # Earlier names of "otp status" and "otp check", kept for scripts.

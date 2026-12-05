@@ -1722,9 +1722,10 @@ def _execute_pairing(
     return outcome
 
 
-@audio_activity()
-def forget_device(mac: str, *, adapter: str | None = None) -> None:
-    """Stop BlueFerry, remove the local bond, and clear the selected phone."""
+def remove_bond(
+    mac: str, *, adapter: str | None = None, clear_audio: bool = False,
+) -> None:
+    """Remove one phone's BlueZ bond without touching the saved registry."""
     normalized = mac.strip().upper()
     if not config.is_valid_mac(normalized):
         raise PairingError("invalid Bluetooth device address")
@@ -1745,8 +1746,6 @@ def forget_device(mac: str, *, adapter: str | None = None) -> None:
         "before_remove": _bluez_device_snapshot(device_path),
     }
     started = time.monotonic()
-    log.info("stopping the user service before forgetting target %s", normalized)
-    _stop_user_service()
     if device is not None:
         try:
             log.info("sending Adapter1.RemoveDevice for %s", device.device_path)
@@ -1773,12 +1772,34 @@ def forget_device(mac: str, *, adapter: str | None = None) -> None:
     teardown["remove_elapsed_s"] = round(time.monotonic() - started, 3)
     _save_pending_teardown(adapter_name, teardown)
     log.debug("BlueZ teardown trace: %s", teardown)
+    if clear_audio:
+        try:
+            PhoneAudioAutoConnectPolicy().configure(None)
+        except Exception:
+            log.warning("could not remove the forgotten phone's audio rule", exc_info=True)
+
+
+@audio_activity()
+def forget_device(mac: str, *, adapter: str | None = None) -> None:
+    """Stop BlueFerry, remove the local bond, and clear the selected phone."""
+    normalized = mac.strip().upper()
+    if not config.is_valid_mac(normalized):
+        raise PairingError("invalid Bluetooth device address")
+    log.info("stopping the user service before forgetting target %s", normalized)
+    _stop_user_service()
+    remove_bond(normalized, adapter=adapter, clear_audio=True)
     clear_local_target()
-    try:
-        PhoneAudioAutoConnectPolicy().configure(None)
-    except Exception:
-        log.warning("could not remove the forgotten phone's audio rule", exc_info=True)
     log.info("cleared configured BlueFerry target %s", normalized)
+
+
+def restart_user_service() -> None:
+    """Restart the user service so it picks up a changed registry."""
+    _restart_user_service()
+
+
+def stop_user_service() -> None:
+    """Stop the user service before changing bonds or the registry."""
+    _stop_user_service()
 
 
 def prepare_target_replacement(

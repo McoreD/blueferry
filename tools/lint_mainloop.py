@@ -125,8 +125,8 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
             ("_wait_for_paired_device", "blocking"),
             ("discover_devices", "blocking"),
             ("discover_devices", "sync-dbus"),
-            ("forget_device", "sync-dbus"),
             ("list_devices", "sync-dbus"),
+            ("remove_bond", "sync-dbus"),
             ("trust_device", "sync-dbus"),
         )
     },
