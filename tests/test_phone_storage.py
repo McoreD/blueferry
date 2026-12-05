@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -128,3 +129,148 @@ def test_contact_sync_pulls_into_the_named_phone(phone):
         assert not config.CONTACTS_DB.exists()
     finally:
         storage.close()
+
+
+def test_migration_moves_the_three_stores_and_their_sidecars(isolated_state):
+    config.ensure_dirs()
+    for path in (config.EVENTS_DB, config.CONTACTS_DB, config.CALLS_DB):
+        path.write_text("legacy", encoding="utf-8")
+    wal = config.EVENTS_DB.with_name(config.EVENTS_DB.name + "-wal")
+    wal.write_text("wal", encoding="utf-8")
+
+    moved = config.migrate_legacy_storage(_ID)
+
+    events = config.phone_events_db(_ID)
+    assert set(moved) == {
+        events,
+        config.phone_contacts_db(_ID),
+        config.phone_calls_db(_ID),
+        events.with_name(events.name + "-wal"),
+    }
+    assert events.read_text(encoding="utf-8") == "legacy"
+    assert events.with_name(events.name + "-wal").read_text(encoding="utf-8") == "wal"
+    for path in (config.EVENTS_DB, config.CONTACTS_DB, config.CALLS_DB, wal):
+        assert not path.exists()
+
+
+def test_migration_leaves_a_legacy_file_when_the_target_exists(isolated_state):
+    config.ensure_dirs()
+    config.EVENTS_DB.write_text("legacy", encoding="utf-8")
+    target = config.phone_events_db(_ID)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("newer", encoding="utf-8")
+
+    assert config.migrate_legacy_storage(_ID) == ()
+    assert config.EVENTS_DB.read_text(encoding="utf-8") == "legacy"
+    assert target.read_text(encoding="utf-8") == "newer"
+
+
+def test_migration_is_a_no_op_without_a_profile_id(isolated_state):
+    config.ensure_dirs()
+    config.EVENTS_DB.write_text("legacy", encoding="utf-8")
+
+    assert config.migrate_legacy_storage("") == ()
+    assert config.EVENTS_DB.exists()
+
+
+def test_migration_refuses_an_invalid_profile_id():
+    with pytest.raises(ValueError):
+        config.migrate_legacy_storage("not-a-uuid")
+
+
+def _sidecar(path, suffix):
+    return path.with_name(path.name + suffix)
+
+
+def test_migration_moves_a_hot_journal_with_its_database(isolated_state):
+    config.ensure_dirs()
+    config.CONTACTS_DB.write_text("legacy", encoding="utf-8")
+    _sidecar(config.CONTACTS_DB, "-journal").write_text("journal", encoding="utf-8")
+
+    config.migrate_legacy_storage(_ID)
+
+    target = config.phone_contacts_db(_ID)
+    assert target.read_text(encoding="utf-8") == "legacy"
+    assert _sidecar(target, "-journal").read_text(encoding="utf-8") == "journal"
+    assert not _sidecar(config.CONTACTS_DB, "-journal").exists()
+    assert target.stat().st_mode & 0o777 == config.STATE_FILE_MODE
+
+
+def test_migration_keeps_a_store_whole_when_a_target_sidecar_exists(isolated_state):
+    config.ensure_dirs()
+    config.EVENTS_DB.write_text("legacy", encoding="utf-8")
+    _sidecar(config.EVENTS_DB, "-journal").write_text("legacy journal", encoding="utf-8")
+    target = config.phone_events_db(_ID)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # A stray journal next to no database must never meet the legacy file.
+    _sidecar(target, "-journal").write_text("stray", encoding="utf-8")
+
+    assert config.migrate_legacy_storage(_ID) == ()
+    assert config.EVENTS_DB.read_text(encoding="utf-8") == "legacy"
+    assert _sidecar(config.EVENTS_DB, "-journal").exists()
+    assert not target.exists()
+    assert _sidecar(target, "-journal").read_text(encoding="utf-8") == "stray"
+
+
+def test_migration_keeps_both_files_and_logs_after_a_legacy_run(isolated_state, caplog):
+    """A run without a profile id writes the legacy file again; nothing is lost."""
+    config.ensure_dirs()
+    config.EVENTS_DB.write_text("first", encoding="utf-8")
+    assert config.migrate_legacy_storage("") == ()
+    assert config.migrate_legacy_storage(_ID) == (config.phone_events_db(_ID),)
+    # One later run could not take the local.env lock and used the legacy path.
+    config.EVENTS_DB.write_text("written by a legacy run", encoding="utf-8")
+
+    with caplog.at_level("WARNING", logger="blueferry.config"):
+        assert config.migrate_legacy_storage(_ID) == ()
+
+    assert config.phone_events_db(_ID).read_text(encoding="utf-8") == "first"
+    assert config.EVENTS_DB.read_text(encoding="utf-8") == "written by a legacy run"
+    assert "events.sqlite" in caplog.text
+
+
+def test_migration_finishes_an_interrupted_move(isolated_state):
+    config.ensure_dirs()
+    config.EVENTS_DB.write_text("legacy", encoding="utf-8")
+    _sidecar(config.EVENTS_DB, "-journal").write_text("journal", encoding="utf-8")
+    target = config.ensure_phone_dirs(_ID) / config.EVENTS_DB.name
+    # The previous run linked the database and stopped before the journal.
+    os.link(config.EVENTS_DB, target)
+
+    moved = config.migrate_legacy_storage(_ID)
+
+    assert set(moved) == {target, _sidecar(target, "-journal")}
+    assert target.read_text(encoding="utf-8") == "legacy"
+    assert _sidecar(target, "-journal").read_text(encoding="utf-8") == "journal"
+    assert not config.EVENTS_DB.exists()
+    assert not _sidecar(config.EVENTS_DB, "-journal").exists()
+
+
+def test_migration_leaves_a_symlinked_legacy_store(isolated_state, tmp_path):
+    config.ensure_dirs()
+    elsewhere = tmp_path / "elsewhere.sqlite"
+    elsewhere.write_text("not ours", encoding="utf-8")
+    config.EVENTS_DB.symlink_to(elsewhere)
+
+    assert config.migrate_legacy_storage(_ID) == ()
+    assert config.EVENTS_DB.is_symlink()
+    assert not config.phone_events_db(_ID).exists()
+
+
+def test_migration_keeps_the_legacy_store_when_a_link_fails(isolated_state, monkeypatch):
+    config.ensure_dirs()
+    config.EVENTS_DB.write_text("legacy", encoding="utf-8")
+    _sidecar(config.EVENTS_DB, "-journal").write_text("journal", encoding="utf-8")
+    real_link = os.link
+
+    def link(source, destination, **kwargs):
+        if str(destination).endswith("-journal"):
+            raise OSError(1, "hard links are not supported")
+        return real_link(source, destination, **kwargs)
+
+    monkeypatch.setattr(config.os, "link", link)
+
+    assert config.migrate_legacy_storage(_ID) == ()
+    assert config.EVENTS_DB.read_text(encoding="utf-8") == "legacy"
+    assert _sidecar(config.EVENTS_DB, "-journal").exists()
+    assert not config.phone_events_db(_ID).exists()

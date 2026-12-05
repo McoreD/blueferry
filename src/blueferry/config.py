@@ -1,6 +1,7 @@
 """Environment-backed configuration and private runtime paths."""
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -10,6 +11,8 @@ from pathlib import Path
 
 from blueferry.phone_numbers import default_phone_region
 from blueferry.private_files import atomic_write_private_text, private_file_lock, read_private_text
+
+log = logging.getLogger(__name__)
 
 MAX_CONFIG_FILE_BYTES = 64 * 1024
 LOCAL_ENV_KEYS = frozenset({
@@ -664,6 +667,110 @@ def delete_phone_storage(profile_id: str) -> tuple[Path, ...]:
         document.unlink()
         removed.append(document)
     return tuple(removed)
+
+
+# SQLite's default rollback journal leaves "-journal" (a hot journal after a
+# crash); "-wal" and "-shm" appear only in WAL mode, which BlueFerry does not
+# enable, but a database must never be separated from any of them.
+_SQLITE_SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _fsync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _migrate_legacy_store(legacy: Path, target: Path) -> list[Path]:
+    """Move one database with its sidecars as a unit, or leave all of it.
+
+    Every file is hard-linked to its new name before any old name is removed,
+    so an interrupted run leaves both names on the same file, and the next run
+    recognizes and finishes it. A link never replaces an existing file.
+    """
+    pairs = [(legacy, target)] + [
+        (legacy.with_name(legacy.name + suffix), target.with_name(target.name + suffix))
+        for suffix in _SQLITE_SIDECAR_SUFFIXES
+    ]
+    if any(old.is_symlink() or new.is_symlink() for old, new in pairs):
+        log.warning("not moving %s: one of its files is a symlink", legacy.name)
+        return []
+    if not legacy.exists():
+        return []
+    resuming = target.exists()
+    if resuming and not _same_file(legacy, target):
+        log.warning(
+            "not moving %s: the phone directory already has one; the legacy file stays",
+            legacy.name,
+        )
+        return []
+    for old, new in pairs[1:]:
+        if not new.exists():
+            continue
+        # Next to a new database a stray journal would be rolled into it.
+        # After an interrupted move it is the legacy file's own journal.
+        if not resuming or (old.exists() and not _same_file(old, new)):
+            log.warning(
+                "not moving %s: the phone directory has a stray %s; the legacy file stays",
+                legacy.name, new.name,
+            )
+            return []
+    present = [(old, new) for old, new in pairs if old.exists()]
+    linked: list[Path] = []
+    try:
+        for old, new in present:
+            if not new.exists():
+                os.link(old, new, follow_symlinks=False)
+                linked.append(new)
+        _fsync_directory(target.parent)
+    except OSError as error:
+        for new in linked:
+            new.unlink(missing_ok=True)
+        log.warning("could not move %s: %s; the legacy file stays", legacy.name, error)
+        return []
+    # The database last: until it goes, the next run can still finish.
+    try:
+        for old, _new in reversed(present):
+            old.unlink()
+        _fsync_directory(legacy.parent)
+    except OSError as error:
+        # Both names still reach the same files, so nothing is lost.
+        log.warning("could not finish moving %s: %s; retrying next start", legacy.name, error)
+        return []
+    for _old, new in present:
+        _secure_state_file(new)
+    return [new for _old, new in present]
+
+
+def migrate_legacy_storage(profile_id: str) -> tuple[Path, ...]:
+    """Move the legacy single-phone stores into one phone's directory.
+
+    Only for a phone that was paired before per-phone directories existed.
+    Each database moves together with its SQLite journal files. A legacy file
+    whose target already exists is left in place and logged, so a later run
+    never overwrites newer data. The shared settings document is not moved.
+    Call it before any store is opened. Returns the paths that were moved.
+    """
+    if not profile_id:
+        return ()
+    if not is_valid_profile_id(profile_id):
+        raise ValueError(f"invalid phone profile id: {profile_id!r}")
+    directory = ensure_phone_dirs(profile_id)
+    moved: list[Path] = []
+    # Two processes starting together must not interleave their moves.
+    with private_file_lock(STATE_DIR / PHONES_DIR_NAME):
+        for legacy in (EVENTS_DB, CONTACTS_DB, CALLS_DB):
+            moved.extend(_migrate_legacy_store(legacy, directory / legacy.name))
+    return tuple(moved)
 
 
 def open_state_file(path: Path, mode: str = "a"):
