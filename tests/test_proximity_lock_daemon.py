@@ -152,6 +152,9 @@ def test_forgetting_the_phone_cancels_a_pending_lock(rig, monkeypatch) -> None:
 
 
 def test_clearing_the_target_cancels_a_pending_lock(rig, monkeypatch) -> None:
+    # Clearing only stops a daemon that targets a phone; pin one instead of
+    # inheriting whatever local.env holds.
+    monkeypatch.setattr(daemon_mod.config, "IPHONE_MAC", "02:00:00:00:00:01")
     monkeypatch.setattr(daemon_mod.config, "current_target", lambda: ("", "hci0"))
     monkeypatch.setattr(daemon_mod.main_loop, "quit", lambda: None)
     rig.link(True)
