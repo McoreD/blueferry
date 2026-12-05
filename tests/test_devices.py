@@ -358,3 +358,30 @@ def test_registry_writes_stay_owner_only(tmp_path):
     devices.add_device("02:00:00:00:00:01", adapter="hci0", path=path)
 
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_set_default_device_refuses_to_demote_a_phone_without_an_id(tmp_path):
+    path = tmp_path / "local.env"
+    _saved(
+        path,
+        "BLUEFERRY_MAC=02:00:00:00:00:01",
+        "BLUEFERRY_ADAPTER=hci0",
+        f"{devices.EXTRA_DEVICES_KEY}=" + json.dumps([
+            {"mac": "02:00:00:00:00:02", "profile_id": _SECOND_ID, "adapter": "hci0"},
+        ]),
+    )
+    before = path.read_text(encoding="utf-8")
+
+    with pytest.raises(devices.RegistryError, match="no profile id"):
+        devices.set_default_device("02:00:00:00:00:02", path=path)
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_add_device_refuses_more_phones_than_the_parser_keeps(tmp_path):
+    path = tmp_path / "local.env"
+    for index in range(devices.MAX_EXTRA_DEVICES + 1):
+        devices.add_device(f"02:00:00:00:01:{index:02X}", adapter="hci0", path=path)
+
+    with pytest.raises(devices.RegistryError, match="too many phones"):
+        devices.add_device("02:00:00:00:02:00", adapter="hci0", path=path)
+    assert len(devices.parse_registry(config.read_local_env(path))) == devices.MAX_EXTRA_DEVICES + 1

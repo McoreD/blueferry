@@ -235,6 +235,9 @@ def add_device(
             entries = list(parse_registry(values))
             if any(entry.mac == normalized for entry in entries):
                 raise RegistryError("that phone is already registered")
+            if len(entries) > MAX_EXTRA_DEVICES:
+                # The parser keeps only this many extras; one more would vanish.
+                raise RegistryError("too many phones are registered")
             entries.append(DeviceEntry(normalized, profile_id or str(uuid.uuid4()), adapter, False))
             saved = _save(target, values, entries)
     except RegistryError:
@@ -274,6 +277,12 @@ def set_default_device(identifier: str, *, path: Path | None = None) -> DeviceEn
                 raise RegistryError("no such phone")
             if chosen.default:
                 return chosen
+            if not entries[0].profile_id:
+                # A demoted phone is saved by profile id; without one the
+                # parser would drop it on the next read.
+                raise RegistryError(
+                    "the default phone has no profile id yet; restart BlueFerry and try again"
+                )
             saved = _save(target, values, [chosen, *(e for e in entries if e is not chosen)])
     except RegistryError:
         raise
