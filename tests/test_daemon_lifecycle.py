@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from blueferry import daemon as daemon_mod
+from blueferry import devices, pair_setup
 from blueferry.bluez_health import BluezHealth
 
 
@@ -851,12 +852,16 @@ def test_mns_loss_reconnects_map_once_per_outage():
     from types import SimpleNamespace
 
     from blueferry import daemon
+    from blueferry.device_link import DeviceLink
 
     reconnects = []
     backfills = []
     instance = daemon.Daemon.__new__(daemon.Daemon)
-    instance.profiles = SimpleNamespace(reconnect=reconnects.append)
-    instance.backfill = SimpleNamespace(request=backfills.append)
+    # The default phone's link owns its MNS state; the daemon delegates.
+    link = DeviceLink.__new__(DeviceLink)
+    link.profiles = SimpleNamespace(reconnect=reconnects.append)
+    link.backfill = SimpleNamespace(request=backfills.append)
+    instance._default = link
     instance._mns_reconnect_spent = False
 
     instance._mns_missing("the iPhone closed MAP notifications")
@@ -1005,3 +1010,465 @@ def test_unconfigured_install_keeps_the_daemon_running(make_daemon, monkeypatch)
     assert instance._check_target_config() is True
     assert instance._restart_after_upgrade is False
     assert stopped == []
+
+
+_DEFAULT_ID = "11111111-1111-4111-8111-111111111111"
+_SECOND_ID = "22222222-2222-4222-8222-222222222222"
+_DEFAULT_MAC = "02:00:00:00:00:01"
+_SECOND_MAC = "02:00:00:00:00:02"
+
+
+def _entries():
+    return (
+        devices.DeviceEntry(_DEFAULT_MAC, _DEFAULT_ID, "hci0", True),
+        devices.DeviceEntry(_SECOND_MAC, _SECOND_ID, "hci0", False),
+    )
+
+
+def test_the_daemon_builds_one_link_per_registry_entry(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+
+    instance = make_daemon()
+
+    assert [link.mac for link in instance._links] == [_DEFAULT_MAC, _SECOND_MAC]
+    assert instance.sessions is instance._default.sessions
+    assert instance.events is instance._default.events
+    assert instance.bearers is instance._default.bearers
+    assert instance._secondary_links[0].sessions.device_mac == _SECOND_MAC
+
+
+def test_an_unconfigured_install_builds_an_inert_default_link(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", lambda: ())
+    # Hermetic: the host's own local.env must not configure the daemon.
+    monkeypatch.setattr(daemon_mod.config, "IPHONE_MAC", daemon_mod.config.PLACEHOLDER_MAC)
+
+    instance = make_daemon()
+
+    assert len(instance._links) == 1
+    assert instance._default.configured is False
+    assert instance._default.full_features is False
+
+
+def test_an_unconfigured_install_starts_no_bluetooth_supervision(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", lambda: ())
+    monkeypatch.setattr(daemon_mod.config, "IPHONE_MAC", daemon_mod.config.PLACEHOLDER_MAC)
+    instance = make_daemon()
+    monkeypatch.setattr(
+        instance, "_initialize_bluetooth",
+        lambda: pytest.fail("an unconfigured daemon must stay idle"),
+    )
+    monkeypatch.setattr(
+        daemon_mod.GLib, "timeout_add_seconds",
+        lambda *_args: pytest.fail("an idle daemon schedules no retry"),
+    )
+
+    assert instance._initialize() is False
+    assert instance._initializing is False
+    assert instance._initialization_retry_id is None
+
+
+def test_legacy_stores_move_before_any_link_opens_them(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    order = []
+    monkeypatch.setattr(
+        daemon_mod.config, "migrate_legacy_storage",
+        lambda profile_id: order.append(("migrate", profile_id)) or (),
+    )
+    link_class = daemon_mod.DeviceLink
+
+    def link(host, entry):
+        order.append(("link", entry.mac))
+        return link_class(host, entry)
+
+    monkeypatch.setattr(daemon_mod, "DeviceLink", link)
+
+    make_daemon()
+
+    assert order == [("migrate", _DEFAULT_ID), ("link", _DEFAULT_MAC), ("link", _SECOND_MAC)]
+
+
+def test_a_secondary_link_gets_messages_and_contacts_only(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+
+    instance = make_daemon()
+    secondary = instance._secondary_links[0]
+
+    dependencies = instance._dependencies_for(secondary)
+
+    assert dependencies.events_path == secondary.events_path
+    assert dependencies.contacts_path == secondary.contacts_path
+    assert dependencies.contacts is secondary.contacts
+    assert dependencies.calls is None
+    assert dependencies.media is None
+    assert dependencies.tether is None
+    assert dependencies.notification_log is None
+
+
+def test_status_reports_every_phone(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    monkeypatch.setattr(pair_setup, "bond_status", lambda *args, **kwargs: True)
+    monkeypatch.setattr(pair_setup, "device_name", lambda *args, **kwargs: "Test iPhone")
+
+    instance = make_daemon()
+    status = instance._status()
+
+    assert status["default_device"] == _DEFAULT_ID
+    assert [device["id"] for device in status["devices"]] == [_DEFAULT_ID, _SECOND_ID]
+
+
+def test_status_counts_the_default_phones_own_events(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    paths = []
+    monkeypatch.setattr(
+        daemon_mod, "history_count",
+        lambda *, storage=None, path=None: paths.append(path) or 0,
+    )
+
+    instance._status()
+
+    assert paths[0] == instance._default.events_path
+
+
+def test_a_changed_registry_restarts_the_daemon(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    stopped = []
+    monkeypatch.setattr(daemon_mod.main_loop, "quit", lambda: stopped.append(True))
+    monkeypatch.setattr(daemon_mod, "bond_status", lambda *args, **kwargs: True)
+    monkeypatch.setattr(daemon_mod.config, "current_target", lambda: (_DEFAULT_MAC, "hci0"))
+    monkeypatch.setattr(daemon_mod.config, "IPHONE_MAC", _DEFAULT_MAC)
+    monkeypatch.setattr(daemon_mod.config, "ADAPTER", "hci0")
+
+    instance._entries = _entries()[:1]
+
+    assert instance._check_target_config() is False
+    assert instance._restart_after_upgrade is True
+    assert stopped == [True]
+
+
+def test_a_cleared_registry_still_stops_without_restart(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    stopped = []
+    monkeypatch.setattr(daemon_mod.main_loop, "quit", lambda: stopped.append(True))
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", lambda: ())
+    monkeypatch.setattr(daemon_mod.config, "current_target", lambda: ("", "hci0"))
+    monkeypatch.setattr(daemon_mod.config, "IPHONE_MAC", _DEFAULT_MAC)
+    monkeypatch.setattr(daemon_mod.config, "ADAPTER", "hci0")
+
+    assert instance._check_target_config() is False
+    assert instance._restart_after_upgrade is False
+    assert stopped == [True]
+
+
+def test_a_secondary_that_lost_its_bond_stops_only_its_link(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    stopped = []
+    secondary = instance._secondary_links[0]
+    instance._started_links.add(_SECOND_MAC)
+    monkeypatch.setattr(secondary, "stop", lambda: stopped.append(_SECOND_MAC))
+    monkeypatch.setattr(
+        daemon_mod, "bond_status", lambda mac, adapter, **kwargs: mac != _SECOND_MAC,
+    )
+    monkeypatch.setattr(daemon_mod.config, "current_target", lambda: (_DEFAULT_MAC, "hci0"))
+    monkeypatch.setattr(daemon_mod.config, "IPHONE_MAC", _DEFAULT_MAC)
+    monkeypatch.setattr(daemon_mod.config, "ADAPTER", "hci0")
+
+    assert instance._check_target_config() is True
+    assert stopped == [_SECOND_MAC]
+
+
+def test_a_secondary_link_starts_from_the_cached_bond_only(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    secondary = instance._secondary_links[0]
+    started = []
+    monkeypatch.setattr(secondary, "start", lambda: started.append(secondary.mac))
+    answers = iter([None, True])
+
+    def cached_bond(mac, adapter, *, cached=False, timeout=None):
+        # The main loop never waits for BlueZ: only the cached snapshot.
+        assert cached is True and timeout is None
+        return next(answers)
+
+    monkeypatch.setattr(daemon_mod, "bond_status", cached_bond)
+
+    assert instance._start_link(secondary) is False
+    assert started == []
+    assert instance._start_link(secondary) is True
+    assert started == [_SECOND_MAC]
+    assert _SECOND_MAC in instance._started_links
+
+
+def test_the_target_check_starts_a_secondary_once_its_bond_is_known(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    secondary = instance._secondary_links[0]
+    started = []
+    monkeypatch.setattr(secondary, "start", lambda: started.append(secondary.mac))
+    # Built while config.IPHONE_MAC named another phone, the default link is
+    # messages-only too, so the same check owes its start.
+    assert instance._default.full_features is False
+    monkeypatch.setattr(instance._default, "start", lambda: started.append(_DEFAULT_MAC))
+    monkeypatch.setattr(daemon_mod, "bond_status", lambda *args, **kwargs: True)
+    monkeypatch.setattr(daemon_mod.config, "current_target", lambda: (_DEFAULT_MAC, "hci0"))
+    monkeypatch.setattr(daemon_mod.config, "IPHONE_MAC", _DEFAULT_MAC)
+    monkeypatch.setattr(daemon_mod.config, "ADAPTER", "hci0")
+    instance._bluetooth_initialized = True
+
+    assert instance._check_target_config() is True
+    assert instance._check_target_config() is True
+    assert started == [_DEFAULT_MAC, _SECOND_MAC]
+
+
+def test_contact_photos_are_erased_for_every_phone(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    erased = []
+    for link in instance._links:
+        monkeypatch.setattr(
+            link, "clear_contact_photos", lambda mac=link.mac: erased.append(mac) or False,
+        )
+
+    assert instance._erase_contact_photos() is True
+    assert erased == [_DEFAULT_MAC, _SECOND_MAC]
+
+
+def test_a_failed_photo_erase_on_one_phone_stays_owed(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    erased = []
+
+    def broken():
+        raise OSError("database is locked")
+
+    monkeypatch.setattr(instance._default, "clear_contact_photos", broken)
+    monkeypatch.setattr(
+        instance._secondary_links[0], "clear_contact_photos",
+        lambda: erased.append(_SECOND_MAC) or True,
+    )
+
+    # The other phone is still erased; the failure keeps the erase owed.
+    assert instance._erase_contact_photos() is False
+    assert erased == [_SECOND_MAC]
+
+
+def test_removing_a_phone_stops_its_link_and_requests_a_restart(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    calls = []
+    secondary = instance._secondary_links[0]
+    monkeypatch.setattr(secondary, "stop", lambda: calls.append("stop"))
+    monkeypatch.setattr(
+        daemon_mod, "remove_bond", lambda mac, **kwargs: calls.append(f"bond:{mac}"),
+    )
+    monkeypatch.setattr(daemon_mod.devices, "remove_device", lambda mac: _entries()[1])
+    monkeypatch.setattr(daemon_mod.config, "delete_phone_storage", lambda profile_id: ())
+    monkeypatch.setattr(daemon_mod.GLib, "idle_add", lambda callback: calls.append("restart"))
+
+    result = instance._remove_device(_SECOND_MAC)
+
+    assert calls == ["stop", f"bond:{_SECOND_MAC}", "restart"]
+    assert result["mac"] == _SECOND_MAC
+
+
+def _inline_worker(instance, monkeypatch):
+    """Run OBEX worker jobs at once, as the worker would deliver them."""
+    def submit(operation, *, on_success=None, on_error=None, reserved=False):
+        try:
+            result = operation()
+        except Exception as error:
+            if on_error is not None:
+                on_error(error)
+            return None
+        if on_success is not None:
+            on_success(result)
+        return None
+
+    monkeypatch.setattr(instance.obex_worker, "submit", submit)
+
+
+def test_remove_device_runs_its_blocking_steps_on_the_worker(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    calls = []
+    secondary = instance._secondary_links[0]
+    monkeypatch.setattr(secondary, "stop", lambda: calls.append("stop"))
+    monkeypatch.setattr(secondary, "close_sessions", lambda: calls.append("sessions"))
+    jobs = []
+    monkeypatch.setattr(
+        instance.obex_worker, "submit",
+        lambda operation, **kwargs: jobs.append((operation, kwargs)),
+    )
+    monkeypatch.setattr(
+        daemon_mod, "remove_bond", lambda mac, **kwargs: calls.append(f"bond:{mac}"),
+    )
+    monkeypatch.setattr(
+        daemon_mod.devices, "remove_device",
+        lambda mac: calls.append(f"registry:{mac}") or _entries()[1],
+    )
+    monkeypatch.setattr(
+        daemon_mod.config, "delete_phone_storage",
+        lambda profile_id: calls.append(f"storage:{profile_id}") or (),
+    )
+    monkeypatch.setattr(daemon_mod.GLib, "idle_add", lambda callback: calls.append("restart"))
+    replies = []
+
+    instance._remove_device_async(_SECOND_ID, replies.append, pytest.fail)
+
+    # Only the link stops on the main loop; BlueZ and the files wait for the worker.
+    assert calls == ["stop"]
+    assert replies == []
+    ((operation, kwargs),) = jobs
+    kwargs["on_success"](operation())
+    assert calls == [
+        "stop", "sessions", f"bond:{_SECOND_MAC}", f"registry:{_SECOND_MAC}",
+        f"storage:{_SECOND_ID}", "restart",
+    ]
+    assert replies[0]["id"] == _SECOND_ID
+
+
+def test_remove_device_refuses_an_unknown_phone_before_touching_anything(
+    make_daemon, monkeypatch,
+):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    monkeypatch.setattr(
+        daemon_mod, "remove_bond", lambda *args, **kwargs: pytest.fail("bond removed"),
+    )
+    monkeypatch.setattr(instance.obex_worker, "submit", lambda *args, **kwargs: pytest.fail())
+
+    with pytest.raises(daemon_mod.NotFoundError):
+        instance._remove_device_async("02:00:00:00:00:09", pytest.fail, pytest.fail)
+
+
+def test_remove_device_keeps_the_bond_of_a_phone_already_gone_from_the_registry(
+    make_daemon, monkeypatch,
+):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    monkeypatch.setattr(instance._secondary_links[0], "stop", lambda: None)
+    _inline_worker(instance, monkeypatch)
+    monkeypatch.setattr(
+        daemon_mod, "remove_bond", lambda *args, **kwargs: pytest.fail("bond removed"),
+    )
+    # Another writer removed it from local.env after this daemon started.
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", lambda: _entries()[:1])
+    monkeypatch.setattr(daemon_mod.GLib, "idle_add", lambda callback: None)
+    failures = []
+
+    instance._remove_device_async(_SECOND_ID, pytest.fail, failures.append)
+
+    assert isinstance(failures[0], daemon_mod.NotFoundError)
+
+
+def test_the_target_check_waits_while_a_phone_is_being_removed(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    monkeypatch.setattr(instance._default, "stop", lambda: None)
+    monkeypatch.setattr(instance.obex_worker, "submit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", lambda: _entries()[1:])
+    monkeypatch.setattr(
+        daemon_mod, "bond_status", lambda *args, **kwargs: pytest.fail("checked a bond"),
+    )
+    monkeypatch.setattr(
+        daemon_mod.main_loop, "quit", lambda: pytest.fail("stopped mid-removal"),
+    )
+
+    instance._remove_device_async(_DEFAULT_ID, pytest.fail, pytest.fail)
+
+    # The bond goes before the registry entry: neither may stop the daemon early.
+    assert instance._check_target_config() is True
+
+
+def test_set_default_device_writes_the_registry_then_requests_a_restart(
+    make_daemon, monkeypatch,
+):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    calls = []
+    promoted = devices.DeviceEntry(_SECOND_MAC, _SECOND_ID, "hci0", True)
+    monkeypatch.setattr(
+        daemon_mod.devices, "set_default_device",
+        lambda identifier: calls.append(f"registry:{identifier}") or promoted,
+    )
+    monkeypatch.setattr(daemon_mod.GLib, "idle_add", lambda callback: calls.append("restart"))
+
+    result = instance._set_default_device(_SECOND_ID)
+
+    assert calls == [f"registry:{_SECOND_ID}", "restart"]
+    assert result == {"id": _SECOND_ID, "mac": _SECOND_MAC, "default": True}
+
+
+def test_set_default_device_keeps_running_when_the_phone_already_is_the_default(
+    make_daemon, monkeypatch,
+):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    monkeypatch.setattr(
+        daemon_mod.devices, "set_default_device", lambda identifier: _entries()[0],
+    )
+    monkeypatch.setattr(
+        daemon_mod.GLib, "idle_add", lambda callback: pytest.fail("restarted"),
+    )
+
+    result = instance._set_default_device(_DEFAULT_ID)
+
+    assert result == {"id": _DEFAULT_ID, "mac": _DEFAULT_MAC, "default": True}
+    assert instance._registry_change_pending is False
+
+
+def test_a_refused_registry_change_is_invalid_args(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+
+    def refuse(identifier):
+        raise devices.RegistryError("the default phone has no profile id yet")
+
+    monkeypatch.setattr(daemon_mod.devices, "set_default_device", refuse)
+
+    with pytest.raises(daemon_mod.InvalidArgumentsError):
+        instance._set_default_device(_SECOND_ID)
+
+
+def test_set_default_device_refuses_an_unknown_phone(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    monkeypatch.setattr(
+        daemon_mod.devices, "set_default_device", lambda identifier: pytest.fail("written"),
+    )
+
+    with pytest.raises(daemon_mod.NotFoundError):
+        instance._set_default_device("02:00:00:00:00:09")
+
+
+def test_the_router_publishes_every_phone(make_daemon, monkeypatch):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    published = {}
+    monkeypatch.setattr(daemon_mod.config, "ensure_dirs", lambda: None)
+    monkeypatch.setattr(daemon_mod, "claim_bus_name", lambda: object())
+    monkeypatch.setattr(
+        daemon_mod, "MessagesService",
+        lambda bus_name, sessions, **kwargs: published.update(kwargs) or SimpleNamespace(
+            retry_storage_unlock=lambda **kwargs: None, emit_status=lambda: None,
+        ),
+    )
+    monkeypatch.setattr(daemon_mod.GLib, "timeout_add", lambda *_args: 1)
+    monkeypatch.setattr(daemon_mod.GLib, "timeout_add_seconds", lambda *_args: 2)
+    monkeypatch.setattr(daemon_mod.signal, "signal", lambda *_args: None)
+    instance.recovery.adapter.reload_journal = lambda: None
+    monkeypatch.setattr(instance.audio_preference, "start", lambda: None)
+    monkeypatch.setattr(instance.events, "set_dbus_service", lambda service: None)
+    monkeypatch.setattr(
+        instance._secondary_links[0].events, "set_dbus_service", lambda service: None,
+    )
+
+    instance.start()
+
+    router = published["operations"]
+    assert isinstance(router, daemon_mod.DeviceOperations)
+    assert all(link.operations is not None for link in instance._links)
+    assert router.list_devices()[1]["id"] == _SECOND_ID

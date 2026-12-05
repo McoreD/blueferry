@@ -248,11 +248,18 @@ def test_notification_action_on_disabled_calls_is_logged_not_raised(make_daemon)
     instance._notification_call_action("voicecall01", "answer")
 
 
-def test_controller_events_are_routed_to_the_dispatcher(make_daemon) -> None:
+def test_controller_events_are_routed_to_the_dispatcher(make_daemon, monkeypatch) -> None:
     instance = make_daemon()
 
     assert instance.calls._on_event == instance.events.call
-    assert instance.events.on_call_action == instance._notification_call_action
+    # The default phone's dispatcher reaches the daemon's call actions.
+    actions = []
+    monkeypatch.setattr(
+        instance, "_notification_call_action",
+        lambda call_id, action: actions.append((call_id, action)),
+    )
+    instance.events.on_call_action("voicecall01", "answer")
+    assert actions == [("voicecall01", "answer")]
 
 
 # ---- ongoing calls (#230) -----------------------------------------------

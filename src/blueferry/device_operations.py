@@ -50,6 +50,8 @@ _TIMED_SECTIONS = frozenset({"conversations", "messages"})
 # Fields that name a thread, contact or address another phone owns.
 _QUALIFIED_FIELDS = ("key", "thread_key", "id", "address")
 _QUALIFIED_LISTS = ("aliases", "phones", "emails")
+_Reply = Callable[[dict], None]
+_Failure = Callable[[Exception], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +62,9 @@ class DeviceManagement:
     set_default: Callable[[str], dict]
     remove: Callable[[str], dict]
     reconnect: Callable[[str], str]
+    # remove_async(identifier, reply, failure): the same removal with its
+    # blocking BlueZ and file steps off the main loop.
+    remove_async: Callable[[str, _Reply, _Failure], None] | None = None
 
 
 class DeviceOperations:
@@ -501,6 +506,13 @@ class DeviceOperations:
 
     def remove_device(self, identifier: str) -> dict:
         return self._management.remove(identifier)
+
+    def remove_device_async(self, identifier: str, reply, failure) -> None:
+        remove_async = getattr(self._management, "remove_async", None)
+        if remove_async is None:
+            reply(self._management.remove(identifier))
+            return
+        remove_async(identifier, reply, failure)
 
     def reconnect_device(self, identifier: str) -> str:
         return self._management.reconnect(identifier)

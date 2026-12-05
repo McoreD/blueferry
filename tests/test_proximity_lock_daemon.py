@@ -379,7 +379,12 @@ def test_daemon_constructor_wiring_locks_through_the_real_dispatcher(
     statuses = []
     instance._emit_status = lambda: statuses.append(True)
 
-    assert instance.bearers._on_status == instance._bearer_status_changed
+    # The default phone's bearer supervisor reports to the daemon.
+    seen = []
+    instance._bearer_status_changed = lambda: seen.append(True)
+    instance.bearers._on_status()
+    del instance._bearer_status_changed
+    assert seen == [True]
     assert instance.proximity.enabled is True
     assert instance.proximity.grace_sec == 20
 
@@ -408,7 +413,11 @@ def test_a_stale_bond_report_flip_only_publishes_status(make_daemon) -> None:
 
     instance = make_daemon()
     # The daemon's own wiring: a flip goes to the plain status emission.
-    assert instance.bearers._on_le_bond_report == instance._emit_status
+    emitted = []
+    instance._emit_status = lambda: emitted.append(True)
+    instance.bearers._on_le_bond_report()
+    del instance._emit_status
+    assert emitted == [True]
     h = _Harness()
     instance.bearers = h.supervisor
     h.supervisor._on_status = instance._bearer_status_changed

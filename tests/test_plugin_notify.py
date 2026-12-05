@@ -554,7 +554,12 @@ def test_daemon_wires_plugin_popups_to_the_sinks_and_back(make_daemon, monkeypat
     from blueferry import daemon as daemon_mod
 
     instance = make_daemon()
-    assert instance.events.plugin_action == instance._plugin_popup_action
+    # The default phone's dispatcher hands popup actions to the daemon.
+    actions: list[object] = []
+    instance._plugin_popup_action = actions.append
+    instance.events.plugin_action("popup")
+    del instance._plugin_popup_action
+    assert actions == ["popup"]
     started: list[object] = []
 
     class Popups:

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from blueferry import contact_sync, daemon
+from blueferry import contact_sync, daemon, device_link
 from blueferry.bluez_health import BluezHealth
 
 
@@ -529,7 +529,7 @@ def test_partial_pbap_starts_contacts_without_map_listener(make_daemon, monkeypa
 
     monkeypatch.setattr(daemon.GLib, "timeout_add_seconds", schedule)
     monkeypatch.setattr(
-        daemon,
+        device_link,
         "MapEventListener",
         lambda **_kwargs: calls.append("unexpected-map-listener"),
     )
@@ -568,8 +568,8 @@ def test_partial_map_starts_listener_without_contacts_work(make_daemon, monkeypa
     value.obex_worker = SimpleNamespace(
         submit=lambda *_args, **_kwargs: calls.append("unexpected-obex-work"),
     )
-    monkeypatch.setattr(daemon, "MapEventListener", Listener)
-    monkeypatch.setattr(daemon, "MnsWatch", _mns_watch(calls))
+    monkeypatch.setattr(device_link, "MapEventListener", Listener)
+    monkeypatch.setattr(device_link, "MnsWatch", _mns_watch(calls))
     monkeypatch.setattr(
         daemon.GLib,
         "timeout_add_seconds",
@@ -623,8 +623,8 @@ def test_map_only_listener_is_replaced_after_obexd_restarts(make_daemon, monkeyp
             callbacks["on_success"](result)
 
     watch_calls = []
-    monkeypatch.setattr(daemon, "MapEventListener", Listener)
-    monkeypatch.setattr(daemon, "MnsWatch", _mns_watch(watch_calls))
+    monkeypatch.setattr(device_link, "MapEventListener", Listener)
+    monkeypatch.setattr(device_link, "MnsWatch", _mns_watch(watch_calls))
     monkeypatch.setattr(value.sessions, "start_monitoring", lambda: None)
     monkeypatch.setattr(sessions_mod, "_create_session", create_session)
     profiles = ProfileSupervisor(
@@ -678,10 +678,10 @@ def test_automatic_contacts_wait_for_map_but_manual_sync_still_works(make_daemon
     value.obex_worker = SimpleNamespace(submit=submit)
     monkeypatch.setattr(contacts_mod, 'pull_phonebook', lambda *_args, **_kwargs: 42)
     monkeypatch.setattr(value.contacts, 'refresh', lambda: 42)
-    monkeypatch.setattr(daemon, 'MapEventListener', lambda **_kwargs: SimpleNamespace(
+    monkeypatch.setattr(device_link, 'MapEventListener', lambda **_kwargs: SimpleNamespace(
         start=lambda: listeners.append(True),
     ))
-    monkeypatch.setattr(daemon, 'MnsWatch', _mns_watch([]))
+    monkeypatch.setattr(device_link, 'MnsWatch', _mns_watch([]))
     monkeypatch.setattr(daemon.GLib, 'timeout_add_seconds', lambda *_args: 123)
     monkeypatch.setattr(daemon.GLib, 'source_remove', lambda _: True)
     profiles = ProfileSupervisor(

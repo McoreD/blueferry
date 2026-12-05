@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 import dbus
 from gi.repository import GLib
 
-from blueferry import __version__, bluez_setup, config
+from blueferry import __version__, bluez_setup, config, devices
 from blueferry.adapter_class_supervisor import AdapterClassSupervisor
 from blueferry.ams.client import AmsClient, AmsNotifySessions
 from blueferry.ams.constants import RemoteCommandID
@@ -61,35 +61,28 @@ from blueferry.calls.controller import CallController
 from blueferry.calls.phone_status import SOURCE_HFP, LowBatteryMonitor, PhoneStatus
 from blueferry.calls.settings import CallAudioSettings, CallsSettings
 from blueferry.commands import run_command
-from blueferry.confirmed_groups import ConfirmedGroupsStore
-from blueferry.connectivity import Connectivity
 from blueferry.contact_photo_settings import ContactPhotoSettings
 from blueferry.contact_photos import PhotoFiles
-from blueferry.contact_repository import ContactRepository
-from blueferry.contact_sync import ContactSync
-from blueferry.contacts import ContactsResolver
 from blueferry.cover_art import PhoneCoverArt
 from blueferry.dbus_service import MessagesService, claim_bus_name
-from blueferry.errors import BlueFerryError, NotReadyError
-from blueferry.event_dispatcher import EventDispatcher
+from blueferry.device_link import DeviceLink
+from blueferry.device_operations import DeviceManagement, DeviceOperations
+from blueferry.errors import (
+    BlueFerryError,
+    InvalidArgumentsError,
+    NotFoundError,
+    NotReadyError,
+)
 from blueferry.events import SmsEvent
 from blueferry.features import FeatureSettings
 from blueferry.gio_dbus import GioDBus
 from blueferry.gio_dbus import system_bus as gio_system_bus
 from blueferry.glib_timers import schedule_periodic
-from blueferry.group_routes import GroupRoutesStore
 from blueferry.history import (
     history_count,
-    mark_event_handles_read,
 )
 from blueferry.limits import MAX_PINNED_NOTIFICATIONS
 from blueferry.media import MediaController, MediaControlSettings
-from blueferry.message_backfill import (
-    MessageBackfill,
-    collect_history,
-    history_enabled,
-    store_backfill,
-)
 from blueferry.notification_apps import MutedAppsStore, NotificationApps
 from blueferry.notification_log import NotificationLog
 from blueferry.notification_pins import PinnedNotificationsStore
@@ -98,13 +91,12 @@ from blueferry.notification_policy import (
     NotificationPolicyStore,
 )
 from blueferry.obex.map_events import MapEventListener
-from blueferry.obex.map_query import list_inbox_since, lookup_otp_metadata
+from blueferry.obex.map_query import lookup_otp_metadata
 from blueferry.obex.mns_watch import MnsWatch
-from blueferry.obex.sessions import SessionManager
 from blueferry.obex.worker import ObexWorker
 from blueferry.otp_context import OtpMetadata
 from blueferry.otp_settings import OtpSettings
-from blueferry.pair_setup import bond_status
+from blueferry.pair_setup import bond_status, remove_bond
 from blueferry.phone_audio_preference import PhoneAudioPreference
 from blueferry.phone_audio_route import PhoneAudioRoute, ResumePlayback
 from blueferry.phone_audio_settings import PhoneAudioSettings
@@ -115,7 +107,7 @@ from blueferry.profile_reset import (
     auto_reset_enabled,
     save_auto_reset,
 )
-from blueferry.profile_supervisor import ProfileSessions, ProfileSupervisor
+from blueferry.profile_supervisor import ProfileSessions
 from blueferry.protocol import BUS_NAME
 from blueferry.proximity_lock import (
     INHIBIT_ADAPTER_OFF,
@@ -126,15 +118,12 @@ from blueferry.proximity_lock import (
     ProximityLockSettings,
     presence_from_bearers,
 )
-from blueferry.read_receipts import ReadReceiptQueue
 from blueferry.setup_verification import (
     CONTACTS,
-    MESSAGE_NOTIFICATIONS,
     NOTIFICATION_ACCESS,
     SetupVerification,
 )
 from blueferry.solicitation_supervisor import SolicitationSupervisor
-from blueferry.starred_threads import StarredThreadsStore
 from blueferry.storage_preparation import PreparedStorage, prepare_storage
 from blueferry.storage_security import StorageSecurity
 from blueferry.tether import NetworkLinkWatch, TetherController, TetherSettings
@@ -186,14 +175,7 @@ def _in_background(target: Callable[[], None], name: str) -> None:
 
 class Daemon:
     def __init__(self) -> None:
-        self.sessions = SessionManager()
         self.obex_worker = ObexWorker()
-        self.read_receipts = ReadReceiptQueue(
-            self.sessions,
-            submit=self.obex_worker.submit,
-            schedule=GLib.timeout_add_seconds,
-            cancel=GLib.source_remove,
-        )
         # Claim the application bus name before touching the keyring. That
         # prevents two simultaneous first launches from creating different
         # keys for the same database.
@@ -202,9 +184,60 @@ class Daemon:
         # Opt-in avatars, saved in settings.json (local.env only seeds it).
         # The cache, sync and storage preparation follow the live setting.
         self.photo_settings = ContactPhotoSettings(log_overrides=True)
-        self.contacts = ContactsResolver(
-            storage=self.storage, photos=self._contact_photos_enabled,
+        self.notification_policy = NotificationPolicyStore()
+        # Seen iPhone apps (memory only) and the saved muted ones.
+        self.notification_apps = NotificationApps(
+            MutedAppsStore(storage=self.storage),
+            policy=lambda: self.notification_policy.value,
+            on_changed=self._notification_apps_changed,
+            on_muted_changed=self._emit_status,
         )
+        self.setup_verification = SetupVerification(config.IPHONE_MAC)
+        # The saved one-time code opt-in (local.env only seeds it).
+        self.otp_settings = OtpSettings(log_overrides=True)
+        # The registry names every phone. An install with no phone still gets
+        # one inert default link, so the daemon's attribute names keep working
+        # and a client can pair the first phone; that link never starts.
+        self._entries = devices.load_registry()
+        self._started_links: set[str] = set()
+        # Links whose start raised or whose bond went away; they wait for
+        # the next daemon start.
+        self._failed_links: set[str] = set()
+        # Set once RemoveDevice or SetDefaultDevice is under way: the target
+        # check then waits for the restart that the change asks for.
+        self._registry_change_pending = False
+        if self._entries:
+            # Move a legacy install's stores before any link opens one: a
+            # link's contact cache reads its store as it is built.
+            try:
+                config.migrate_legacy_storage(self._entries[0].profile_id)
+            except Exception:
+                # The legacy files stay where they are and the next start
+                # tries again; the phone's own directory may be unusable.
+                log.warning("could not move the legacy stores", exc_info=True)
+            links = [DeviceLink(self, entry) for entry in self._entries]
+        else:
+            links = [DeviceLink(self, devices.DeviceEntry(
+                config.IPHONE_MAC, "", config.ADAPTER, True,
+            ))]
+        self._links: list[DeviceLink] = links
+        self._default = links[0]
+        self._secondary_links: list[DeviceLink] = links[1:]
+        # The daemon keeps its attribute names for the default phone.
+        self.sessions = self._default.sessions
+        self.read_receipts = self._default.read_receipts
+        self.contacts = self._default.contacts
+        self.connectivity = self._default.connectivity
+        self.starred_threads = self._default.starred_threads
+        self.confirmed_groups = self._default.confirmed_groups
+        self.group_routes = self._default.group_routes
+        self.events = self._default.events
+        self.backfill = self._default.backfill
+        self.contact_sync = self._default.contact_sync
+        self.bearers = self._default.bearers
+        self.profiles = self._default.profiles
+        # listener, mns_watch and _mns_reconnect_spent are properties that
+        # write through to the default link.
         # Keep cleanup ownership across opt-outs. Sweep only after claiming
         # the bus name, so another launch cannot delete the live owner's files.
         self._avatar_files = PhotoFiles(
@@ -221,66 +254,9 @@ class Daemon:
             self.photo_files = self._avatar_files
         elif self.photo_settings.known:
             self._photo_erase_pending = not self._erase_contact_photos()
-        self.connectivity = Connectivity()
-        self.notification_policy = NotificationPolicyStore()
-        self.starred_threads = StarredThreadsStore(storage=self.storage)
-        # Seen iPhone apps (memory only) and the saved muted ones.
-        self.notification_apps = NotificationApps(
-            MutedAppsStore(storage=self.storage),
-            policy=lambda: self.notification_policy.value,
-            on_changed=self._notification_apps_changed,
-            on_muted_changed=self._emit_status,
-        )
-        self.confirmed_groups = ConfirmedGroupsStore(storage=self.storage)
-        self.group_routes = GroupRoutesStore(storage=self.storage)
-        self.setup_verification = SetupVerification(config.IPHONE_MAC)
-        # The saved one-time code opt-in (local.env only seeds it).
-        self.otp_settings = OtpSettings(log_overrides=True)
-        self.events = EventDispatcher(
-            self.contacts,
-            defer_mark_read=self._defer_message_read_path,
-            notification_policy=lambda: self.notification_policy.value,
-            contacts_only_notifications=(
-                lambda: self.notification_policy.contacts_only
-            ),
-            notification_open_target=self.notification_policy.open_target,
-            storage=self.storage,
-            on_incoming_message=lambda: self._verify_setup_task(MESSAGE_NOTIFICATIONS),
-            perform_ancs_action=self._perform_ancs_action,
-            ancs_actions_enabled=self._ancs_actions_active,
-            ancs_app_seen=self.notification_apps.observe,
-            ancs_app_muted=self.notification_apps.is_muted,
-            on_call_action=self._notification_call_action,
-            # Always wired, so switching photos on needs no new sink; it
-            # returns no icon while photos are off.
-            contact_photo=self._contact_photo_path,
-            resolve_otp_metadata=self._resolve_otp_metadata,
-            plugin_action=self._plugin_popup_action,
-            otp_autocopy=lambda: self.otp_settings.enabled,
-        )
         # Popups from plugins with the notify capability; watched once the
         # sinks exist. Inert while no such plugin is installed and enabled.
         self.plugin_popups: PluginPopups | None = None
-        self.listener: MapEventListener | None = None
-        self.mns_watch: MnsWatch | None = None
-        # Missed incoming messages, listed once per MAP/MNS connection while
-        # message history is on. Late-bound timers so test patches apply.
-        self.backfill = MessageBackfill(
-            enabled=lambda: history_enabled(self.storage),
-            session_path=lambda: getattr(self.sessions.map, "path", None),
-            submit=lambda *args, **kwargs: self.obex_worker.submit(*args, **kwargs),
-            list_inbox=list_inbox_since,
-            collect=lambda: collect_history(self.storage),
-            store=lambda payloads, handles, floor: store_backfill(
-                self.storage, payloads, handles, floor,
-            ),
-            resolve_contact=lambda raw: self.contacts.resolve(raw),
-            on_changed=self._backfill_changed,
-            schedule=lambda delay, callback: GLib.timeout_add_seconds(delay, callback),
-            cancel=lambda source: GLib.source_remove(source),
-        )
-        # One MAP reconnect per MNS outage; seeing MNS again rearms it.
-        self._mns_reconnect_spent = False
         self.ancs: AncsClient | None = None
         # Opt-in Apple Media Service. The controller exists whenever the user
         # opted in so clients can see why media is unavailable; the GATT
@@ -327,29 +303,13 @@ class Daemon:
             f"/org/bluez/{config.ADAPTER}/"
             f"dev_{config.IPHONE_MAC.replace(':', '_')}"
         )
-        # Keep LE out of the initial post-pair window.  The first OBEX
-        # attempt below either establishes ordinary Classic MAP/PBAP or gives
-        # iOS a chance to reject it before ANCS is allowed to connect.
+        # The default link's bearer supervisor keeps LE out of the initial
+        # post-pair window (see DeviceLink); its callbacks reach these
+        # components late-bound, so they may be built after the links.
         self.bluez_health = BluezHealth(
             ping=_ping_bluez,
             owner_pid=_bluez_pid,
             on_change=self._on_bluez_health_changed,
-        )
-        self.bearers = BearerSupervisor(
-            device_path,
-            le_enabled=False,
-            on_status=self._bearer_status_changed,
-            on_le_state=self._observe_le_state,
-            on_le_dial=self.solicitation.set_dialing,
-            on_reconnect_state=self._emit_status,
-            inbound_le_primed=self.solicitation.active,
-            le_bond_detection=self._le_bond_detection_applies,
-            # Publish the report only; a flip is not a bearer transition.
-            on_le_bond_report=self._emit_status,
-            bluez_blocked=lambda: self.bluez_health.unresponsive,
-            profile_busy=lambda: self.phone_audio_route.busy,
-            on_bluez_error=self.bluez_health.report,
-            on_bluez_ok=self.bluez_health.report_success,
         )
         # Calls-state and phone-status changes often arrive in bursts (a
         # modem going away, a flapping indicator); coalesce their
@@ -501,14 +461,6 @@ class Daemon:
             schedule=GLib.timeout_add_seconds,
             cancel=GLib.source_remove,
         )
-        self.contact_sync = ContactSync(
-            sessions=self.sessions,
-            storage=self.storage,
-            contacts=self.contacts,
-            submit=lambda *args, **kwargs: self.obex_worker.submit(*args, **kwargs),
-            on_refreshed=self._contacts_refreshed,
-            photos=lambda: self.photo_settings.saved,
-        )
         # Opt-in: until the user turns it on nothing is pulled, stored, or
         # scheduled, and no CallHistorySync exists.
         self.call_history_settings = CallHistorySettings(log_overrides=True)
@@ -542,22 +494,6 @@ class Daemon:
         self._initializing = True
         self._bluetooth_initialized = False
         self._target_bond_status: bool | None = None
-        self.profiles = ProfileSupervisor(
-            self.sessions,
-            self.obex_worker,
-            self.connectivity,
-            on_ready=self._post_sessions_setup,
-            on_lost=self._profiles_lost,
-            on_status=self._emit_status,
-            on_partial_ready=self._post_available_sessions_setup,
-            on_attempt_pending=(
-                self.bearers.hold_le if config.ANCS_ENABLED else None
-            ),
-            on_first_attempt_complete=(
-                self.bearers.enable_le if config.ANCS_ENABLED else None
-            ),
-            attempt_ready=lambda: classic_reachable(self.bearers, self.sessions),
-        )
         recovery_adapter = BluezRecoveryAdapter(
             config.ADAPTER, config.IPHONE_MAC,
         )
@@ -576,6 +512,32 @@ class Daemon:
             resume=self._resume_after_recovery,
             blocked=lambda: self.bluez_health.unresponsive,
         )
+
+    # ---- the default phone's link state ----------------------------------
+
+    @property
+    def listener(self) -> MapEventListener | None:
+        return self._default.listener
+
+    @listener.setter
+    def listener(self, value: MapEventListener | None) -> None:
+        self._default.listener = value
+
+    @property
+    def mns_watch(self) -> MnsWatch | None:
+        return self._default.mns_watch
+
+    @mns_watch.setter
+    def mns_watch(self, value: MnsWatch | None) -> None:
+        self._default.mns_watch = value
+
+    @property
+    def _mns_reconnect_spent(self) -> bool:
+        return self._default._mns_reconnect_spent
+
+    @_mns_reconnect_spent.setter
+    def _mns_reconnect_spent(self, value: bool) -> None:
+        self._default._mns_reconnect_spent = value
 
     def _recovery_observation(self) -> RecoveryObservation:
         ancs = self.ancs
@@ -993,51 +955,20 @@ class Daemon:
         # Construction may overlap the previous daemon finishing recovery.
         # Only its successor may refresh or act on the persisted obligation.
         self.recovery.adapter.reload_journal()
+        for link in self._links:
+            link.attach_operations(self._dependencies_for(link))
         self._dbus_service = MessagesService(
             self._bus_name,
             self.sessions,
-            BackendDependencies(
-                on_sent=self.events.sent,
-                on_group_sent=self.events.group_sent,
-                submit_obex=self.obex_worker.submit,
-                defer_mark_read=self._defer_message_reads,
-                sync_contacts=self.contact_sync.sync,
-                contacts=self.contacts,
-                status_provider=self._status,
-                notification_policy=self.notification_policy,
-                on_notification_policy_changed=self._notification_policy_changed,
-                starred_threads=self.starred_threads,
-                notification_apps=self.notification_apps,
-                confirmed_groups=self.confirmed_groups,
-                group_routes=self.group_routes,
-                storage=self.storage,
-                prepare_storage=lambda storage: prepare_storage(
-                    storage, photos=self._contact_photos_enabled,
+            operations=DeviceOperations(
+                self._links,
+                management=DeviceManagement(
+                    list_devices=self._list_devices,
+                    set_default=self._set_default_device,
+                    remove=self._remove_device,
+                    reconnect=self._reconnect_device,
+                    remove_async=self._remove_device_async,
                 ),
-                on_storage_prepared=self._apply_storage_preparation,
-                on_storage_changed=self._on_storage_changed,
-                set_proximity_lock=self._set_proximity_lock,
-                reconnect_phone=self._reconnect_phone,
-                call_history=lambda: self.call_history,
-                set_call_history=self._set_call_history,
-                open_notification_click=self.events.open_notification_click,
-                media=lambda: self.media,
-                set_media_control=self._set_media_control,
-                calls=self.calls,
-                set_calls_enabled=self._set_calls_enabled,
-                call_audio=self.call_audio,
-                set_phone_battery_warning=self._set_battery_warning,
-                set_auto_profile_reset=self._set_auto_profile_reset,
-                set_media_mpris=self._set_media_mpris,
-                tether=self.tether,
-                set_tethering=self._set_tethering,
-                phone_audio=self.audio_preference,
-                notification_log=self.notification_log,
-                notification_content=config.SHOW_NOTIFICATION_CONTENT,
-                features=FeatureSettings(),
-                contact_photos=self._contact_photos_enabled,
-                set_contact_photos=self._set_contact_photos,
-                set_otp_autocopy=self._set_otp_autocopy,
             ),
         )
         if self.notification_log is not None:
@@ -1045,6 +976,8 @@ class Daemon:
                 self._dbus_service.emit_notifications_changed
             )
         self.events.set_dbus_service(self._dbus_service)
+        for link in self._secondary_links:
+            link.events.set_dbus_service(self._dbus_service)
         self.audio_preference.start()
         self._publish_media()
         self._initialize_storage()
@@ -1371,22 +1304,29 @@ class Daemon:
             failed(error)
 
     def _reload_contact_photos(self) -> None:
-        # Reload the cache with or without photo references and tell clients.
-        try:
-            self.contacts.refresh()
-        except Exception as error:
-            log.warning("could not reload contacts after a photo change: %s",
-                        type(error).__name__)
+        # Reload every phone's cache with or without photo references and
+        # tell clients.
+        for contacts in [self.contacts, *(link.contacts for link in self._secondary_links)]:
+            try:
+                contacts.refresh()
+            except Exception as error:
+                log.warning("could not reload contacts after a photo change: %s",
+                            type(error).__name__)
         self._emit_status()
 
     def _erase_contact_photos(self) -> bool:
-        try:
-            if ContactRepository(self.storage).clear_photos():
-                log.info("erased contact photos retained while the option was enabled")
-        except Exception as error:
-            log.warning("could not erase retained contact photos: %s", type(error).__name__)
-            return False
-        return True
+        """Erase every phone's retained photos; any failure keeps the erase owed."""
+        erased_all = True
+        for link in self._links:
+            try:
+                if link.clear_contact_photos():
+                    log.info("erased contact photos retained while the option was enabled")
+            except Exception as error:
+                log.warning(
+                    "could not erase retained contact photos: %s", type(error).__name__,
+                )
+                erased_all = False
+        return erased_all
 
     def _clear_photo_files(self) -> None:
         if self.photo_files is not None:
@@ -1400,33 +1340,21 @@ class Daemon:
             self.photo_files.retire()
 
     def _apply_storage_preparation(self, prepared: PreparedStorage) -> None:
-        self._clear_photo_files()
-        self.contacts.adopt_cache(prepared.contacts)
-        self.contact_sync.storage_prepared()
-        if self.call_history is not None:
-            self.call_history.adopt(prepared.call_history)
-        if prepared.has_messages:
-            self._mark_setup_task(MESSAGE_NOTIFICATIONS)
-        self._settle_contact_photos()
+        self._default._apply_storage_preparation(prepared)
 
     def _on_storage_changed(self) -> None:
-        self._clear_photo_files()
-        if self.storage.status.can_write and self.contacts.count() > 0:
-            self._mark_setup_task(CONTACTS)
-        self.contact_sync.storage_changed()
-        if self.call_history is not None:
-            self.call_history.storage_changed()
-        if self.notification_log is not None:
-            self.notification_log.storage_changed()
-        # Saved mutes become readable (or unreadable) with the storage.
-        self.notification_apps.storage_changed()
-        # Unlocking (or enabling) history catches up on what MAP missed.
-        self.backfill.request("storage changed")
-        self._emit_status()
+        self._default._on_storage_changed()
 
     def _initialize(self) -> bool:
         self._startup_id = None
         self._initialization_retry_id = None
+        if not self._default.configured:
+            # No phone is configured: keep the control surface up and stay
+            # idle. Pairing changes the registry, which restarts the daemon.
+            log.info("no iPhone is configured; staying idle for pairing")
+            self._initializing = False
+            self._emit_status()
+            return False
         try:
             self._initialize_bluetooth()
         except PairingRequiredError as error:
@@ -1445,6 +1373,11 @@ class Daemon:
         return False
 
     def _initialize_bluetooth(self) -> None:
+        if not self._default.full_features:
+            # A promoted default that local.env has not caught up with, or an
+            # install whose saved phone differs from the module constants.
+            self._initialize_links_only()
+            return
         if (config.ANCS_ENABLED or self.recovery.adapter.restore_pending
                 or self.recovery.adapter.cleanup_pending):
             self.recovery.start()
@@ -1557,6 +1490,8 @@ class Daemon:
         # creation itself belongs to the serialized OBEX worker.
         self.profiles.start()
         self._bluetooth_initialized = True
+        for link in self._secondary_links:
+            self._start_link(link)
         if not config.ANCS_ENABLED and not self.recovery.adapter.cleanup_pending:
             self.recovery.stop()
 
@@ -1565,6 +1500,42 @@ class Daemon:
             log.warning("    No MAP/PBAP session yet; retry is automatic.")
         # The "ready" line in the happy path is emitted by
         # _post_sessions_setup, so we don't duplicate it here.
+
+    def _start_link(self, link: DeviceLink) -> bool:
+        """Start one messages-only link; a failure never blocks the other phones.
+
+        Only BlueZ's cached bond snapshot is read, so the main loop never
+        waits on BlueZ. While that snapshot is pending the link stays stopped
+        and the periodic target check tries again.
+        """
+        if link.mac in self._started_links:
+            return True
+        if not link.configured or link.mac in self._failed_links:
+            return False
+        if bond_status(link.mac, link.adapter, cached=True) is not True:
+            return False
+        try:
+            link.start()
+        except Exception:
+            log.exception("could not start the link for %s", link.mac)
+            # A half-started link is stopped and waits for the next start.
+            self._failed_links.add(link.mac)
+            link.stop()
+            return False
+        self._started_links.add(link.mac)
+        log.info("started the messages link for %s", link.mac)
+        return True
+
+    def _start_owed_links(self) -> None:
+        """Start every messages-only link whose bond is now known."""
+        for link in self._links:
+            if not link.full_features:
+                self._start_link(link)
+
+    def _initialize_links_only(self) -> None:
+        """Messages and contacts only: no ANCS, calls, media, audio or tether."""
+        self._start_owed_links()
+        self._bluetooth_initialized = True
 
     def _start_plugin_popups(self) -> None:
         """Watch for content-free plugin popups (PLUGINS.md, capability notify)."""
@@ -1741,16 +1712,9 @@ class Daemon:
         except Exception as error:
             failed(error)
 
-    def _profiles_lost(self, _reason: str) -> None:
+    def _profiles_lost(self, reason: str) -> None:
         """Stop consumers that hold objects belonging to old sessions."""
-        self.solicitation.set_needed(True)
-        self.backfill.stop()
-        if self.mns_watch is not None:
-            self.mns_watch.stop()
-            self.mns_watch = None
-        if self.listener is not None:
-            self.listener.stop()
-            self.listener = None
+        self._default._profiles_lost(reason)
 
     def _watch_sleep_resume(self) -> None:
         """Refresh profile sessions after suspend without waiting for a send."""
@@ -1822,86 +1786,34 @@ class Daemon:
 
     def _post_available_sessions_setup(self) -> None:
         """Start consumers for whichever OBEX profiles are currently live."""
-        self.contact_sync.profiles_available()
-        if self.call_history is not None:
-            self.call_history.profiles_available()
-
-        # Wire up MAP MNS listener.
-        # Resolve through the current cache; contacts refreshes in place.
-        if self.sessions.map is not None and self.listener is None:
-            self.listener = MapEventListener(
-                sessions=self.sessions,
-                on_sms=self._map_message,
-                on_read=self._message_read,
-                resolve_contact=lambda raw: self.contacts.resolve(raw),
-                submit_obex=self.obex_worker.submit,
-            )
-            self.listener.start()
-            self.mns_watch = MnsWatch(
-                config.IPHONE_MAC,
-                on_missing=self._mns_missing,
-                on_present=self._mns_present,
-            )
-            self.mns_watch.start()
-            self.backfill.request("MAP connected")
+        self._default._post_available_sessions_setup()
 
     def _map_message(self, event) -> None:
         """A live MNS message; a copy the backfill already stored only notifies."""
-        self.events.message(event, persist=self.backfill.live_message(event))
+        self._default._map_message(event)
 
     def _backfill_changed(self) -> None:
-        if self._dbus_service is not None:
-            self._dbus_service.emit_history_changed()
+        self._default._backfill_changed()
 
     def _mns_present(self) -> None:
-        self._mns_reconnect_spent = False
-        self.backfill.request("MAP notifications connected")
+        self._default._mns_present()
 
     def _mns_missing(self, reason: str) -> None:
         """Recreate MAP, whose registration is what makes the iPhone open MNS."""
-        if self._mns_reconnect_spent:
-            log.warning(
-                "%s again after reconnecting MAP; new messages will not arrive "
-                "until the iPhone reconnects",
-                reason,
-            )
-            return
-        self._mns_reconnect_spent = True
-        log.warning("%s; reconnecting MAP", reason)
-        self.profiles.reconnect(reason)
+        self._default._mns_missing(reason)
 
     def _message_read(self, handle: str) -> None:
-        self.events.message_read(handle)
-        if mark_event_handles_read([handle], storage=self.storage):
-            if self._dbus_service is not None:
-                self._dbus_service.emit_history_changed()
+        self._default._message_read(handle)
 
     def _defer_message_reads(self, session_path: str, handles: Sequence[str]) -> None:
-        session = self.sessions.map
-        if session is None or session_path != session.path:
-            return
-        for handle in handles:
-            self.events.message_read(handle)
-        self.read_receipts.defer(session_path, handles)
+        self._default._defer_message_reads(session_path, handles)
 
     def _defer_message_read_path(self, path: str) -> None:
-        session_path, _, handle = path.rpartition("/")
-        self._defer_message_reads(session_path, [handle])
+        self._default._defer_message_read_path(path)
 
     def _post_sessions_setup(self) -> None:
         """Finish setup once both MAP and PBAP are live."""
-        self._post_available_sessions_setup()
-
-        self._sync_solicitation()
-        # Only when tethering and automatic tethering are both enabled, and
-        # never ahead of MAP/PBAP: the phone's first host-initiated transactions stay theirs.
-        self.tether.maybe_autoconnect()
-
-        log.info(
-            "=== BlueFerry ready (contacts=%d, sinks=%s) ===",
-            self.contacts.count(),
-            self.events.names,
-        )
+        self._default._post_sessions_setup()
 
     def _ancs_actions_active(self) -> bool:
         """Whether ANCS action labels may be requested and shown at all."""
@@ -1973,14 +1885,7 @@ class Daemon:
 
     def _contacts_refreshed(self) -> None:
         """GLib-side follow-up after a pull replaced the contact cache."""
-        # Completing PullAll proves that the iPhone granted Sync Contacts,
-        # even when its phonebook is empty.
-        self._mark_setup_task(CONTACTS)
-        self._retire_photo_files()
-        if self._dbus_service is not None:
-            self._dbus_service.operations.invalidate_conversations()
-            self._dbus_service.emit_history_changed()
-        self._emit_status()
+        self._default._contacts_refreshed()
 
     def request_call_history_sync(self, reason: str, *, full: bool = True) -> None:
         """Integration hook, e.g. for an HFP "call ended" event.
@@ -2069,6 +1974,8 @@ class Daemon:
             "backend_release": self._running_release,
             "_build_id": self._running_build_id,
             "phone_profile_id": config.current_profile_id(config.IPHONE_MAC),
+            "devices": [link.status() for link in self._links],
+            "default_device": self._default.profile_id,
             "initializing": self._initializing,
             "ancs": bool(ancs and ancs.connected),
             "ancs_subscribed": bool(ancs and ancs.subscribed),
@@ -2089,7 +1996,7 @@ class Daemon:
             **self._phone_status(),
             "contacts": self.contacts.count(),
             **self._contact_photo_status(),
-            "events": history_count(storage=self.storage),
+            "events": history_count(storage=self.storage, path=self._default.events_path),
             "verified_iphone_setup": list(self.setup_verification.verified),
             "history_retention_days": config.HISTORY_RETENTION_DAYS,
             # Always present: clients show the opt-in checkbox from these.
@@ -2158,6 +2065,186 @@ class Daemon:
             self._controller_identity_cache = cached
         return cached
 
+    # ---- phones ----------------------------------------------------------
+
+    def _dependencies_for(self, link: DeviceLink) -> BackendDependencies:
+        """One phone's BackendDependencies over the shared daemon services."""
+        common = dict(
+            on_sent=link.events.sent,
+            on_group_sent=link.events.group_sent,
+            submit_obex=self.obex_worker.submit,
+            defer_mark_read=link._defer_message_reads,
+            sync_contacts=link.contact_sync.sync,
+            contacts=link.contacts,
+            status_provider=self._status,
+            notification_policy=self.notification_policy,
+            on_notification_policy_changed=self._notification_policy_changed,
+            starred_threads=link.starred_threads,
+            notification_apps=self.notification_apps,
+            confirmed_groups=link.confirmed_groups,
+            group_routes=link.group_routes,
+            storage=self.storage,
+            events_path=link.events_path,
+            contacts_path=link.contacts_path,
+            calls_path=link.calls_path,
+            prepare_storage=lambda storage: prepare_storage(
+                storage,
+                photos=self._contact_photos_enabled,
+                events_path=link.events_path,
+                contacts_path=link.contacts_path,
+                calls_path=link.calls_path,
+                settings_path=link.settings_path,
+            ),
+            on_storage_prepared=link._apply_storage_preparation,
+            on_storage_changed=link._on_storage_changed,
+            reconnect_phone=lambda: self._reconnect_link(link),
+            open_notification_click=link.events.open_notification_click,
+            features=FeatureSettings(),
+            contact_photos=self._contact_photos_enabled,
+            set_contact_photos=self._set_contact_photos,
+            set_otp_autocopy=self._set_otp_autocopy,
+        )
+        if not link.full_features:
+            # Messages and contacts only: no calls, media, audio, tether,
+            # proximity, notification history or battery warning.
+            return BackendDependencies(**common)  # type: ignore[arg-type]
+        return BackendDependencies(
+            **common,  # type: ignore[arg-type]
+            set_proximity_lock=self._set_proximity_lock,
+            call_history=lambda: self.call_history,
+            set_call_history=self._set_call_history,
+            media=lambda: self.media,
+            set_media_control=self._set_media_control,
+            calls=self.calls,
+            set_calls_enabled=self._set_calls_enabled,
+            call_audio=self.call_audio,
+            set_phone_battery_warning=self._set_battery_warning,
+            set_auto_profile_reset=self._set_auto_profile_reset,
+            set_media_mpris=self._set_media_mpris,
+            tether=self.tether,
+            set_tethering=self._set_tethering,
+            phone_audio=self.audio_preference,
+            notification_log=self.notification_log,
+            notification_content=config.SHOW_NOTIFICATION_CONTENT,
+        )
+
+    def _link_for(self, identifier: str) -> DeviceLink:
+        """The link of a phone this daemon was started with, by id or MAC."""
+        entry = devices.find_entry(self._entries, identifier)
+        link = next(
+            (item for item in self._links if entry is not None and item.mac == entry.mac),
+            None,
+        )
+        if link is None:
+            raise NotFoundError("unknown phone")
+        return link
+
+    def _list_devices(self) -> list[dict]:
+        return [link.status() for link in self._links]
+
+    def _set_default_device(self, identifier: str) -> dict:
+        """Make one phone the default; the daemon restarts after answering."""
+        current = devices.find_entry(self._entries, identifier)
+        if current is None:
+            raise NotFoundError("unknown phone")
+        try:
+            entry = devices.set_default_device(identifier)
+        except devices.RegistryError as error:
+            raise InvalidArgumentsError(str(error)) from error
+        if not current.default:
+            self._restart_for_registry_change()
+        return {"id": entry.id, "mac": entry.mac, "default": entry.default}
+
+    def _begin_removal(self, identifier: str) -> tuple[devices.DeviceEntry, DeviceLink]:
+        """Check the phone and stop its link; the main-loop half of a removal."""
+        entry = devices.find_entry(self._entries, identifier)
+        if entry is None:
+            raise NotFoundError("unknown phone")
+        link = self._link_for(identifier)
+        # From here the bond and the registry change under the target check.
+        self._registry_change_pending = True
+        link.stop()
+        self._started_links.discard(link.mac)
+        return entry, link
+
+    def _finish_removal(self, entry: devices.DeviceEntry, link: DeviceLink) -> dict:
+        """The blocking half of a removal: OBEX state, bond, registry, files."""
+        link.close_sessions()
+        if devices.find_entry(devices.load_registry(), entry.mac) is None:
+            # Another writer removed it after this daemon started; its bond
+            # may belong to a new owner of the address now.
+            raise NotFoundError("unknown phone")
+        remove_bond(entry.mac, adapter=entry.adapter, clear_audio=entry.default)
+        try:
+            devices.remove_device(entry.mac)
+        except devices.RegistryError as error:
+            raise InvalidArgumentsError(str(error)) from error
+        removed = config.delete_phone_storage(entry.profile_id)
+        log.info("removed %s and %d stored path(s)", entry.mac, len(removed))
+        return {"id": entry.id, "mac": entry.mac, "removed_paths": len(removed)}
+
+    def _remove_device(self, identifier: str) -> dict:
+        """Forget one phone in one call; the daemon restarts after answering."""
+        entry, link = self._begin_removal(identifier)
+        try:
+            return self._finish_removal(entry, link)
+        finally:
+            # The link is stopped either way; a fresh start restores a
+            # consistent set of phones.
+            self._restart_for_registry_change()
+
+    def _remove_device_async(
+        self,
+        identifier: str,
+        reply: Callable[[dict], None],
+        failure: Callable[[Exception], None],
+    ) -> None:
+        """RemoveDevice with the BlueZ and file steps on the OBEX worker.
+
+        The worker is serialized, so every OBEX job the phone queued before
+        it stopped finishes before its sessions and files go.
+        """
+        entry, link = self._begin_removal(identifier)
+
+        def completed(result: dict) -> None:
+            self._restart_for_registry_change()
+            reply(result)
+
+        def failed(error: Exception) -> None:
+            log.warning("could not remove %s: %s", entry.mac, type(error).__name__)
+            self._restart_for_registry_change()
+            failure(error)
+
+        try:
+            self.obex_worker.submit(
+                lambda: self._finish_removal(entry, link),
+                on_success=completed, on_error=failed,
+            )
+        except Exception as error:
+            failed(error)
+
+    def _reconnect_device(self, identifier: str) -> str:
+        return self._reconnect_link(self._link_for(identifier))
+
+    def _reconnect_link(self, link: DeviceLink) -> str:
+        if link.full_features:
+            return self._reconnect_phone()
+        result = link.bearers.reconnect_now()
+        log.info("manual reconnect for %s: %s", link.mac, result)
+        if result == "unavailable":
+            raise NotReadyError("no iPhone is being supervised")
+        return result
+
+    def _restart_for_registry_change(self) -> None:
+        """Answer the caller first, then ask for a restart that reads local.env."""
+        self._registry_change_pending = True
+        self._restart_after_upgrade = True
+        GLib.idle_add(self._quit_for_restart)
+
+    def _quit_for_restart(self) -> bool:
+        main_loop.quit()
+        return False
+
     def _check_package_release(self) -> bool:
         current = installed_release()
         current_sha = installed_build_sha()
@@ -2187,6 +2274,43 @@ class Daemon:
         return False
 
     def _check_target_config(self) -> bool:
+        if self._registry_change_pending:
+            # RemoveDevice or SetDefaultDevice is between its writes and the
+            # restart it asked for; a half-applied change must not stop the
+            # daemon first.
+            return True
+        entries = devices.load_registry()
+        if entries and self._registry_changed(entries):
+            log.info("the phone registry changed; restarting daemon")
+            self._restart_after_upgrade = True
+            main_loop.quit()
+            return False
+        for link in self._secondary_links:
+            if link.mac not in self._started_links:
+                continue
+            if bond_status(link.mac, link.adapter, cached=True) is False:
+                log.warning("%s lost its bond; stopping its link", link.mac)
+                link.stop()
+                self._started_links.discard(link.mac)
+                # A re-paired phone comes back with the next daemon start.
+                self._failed_links.add(link.mac)
+        if self._bluetooth_initialized:
+            self._start_owed_links()
+        # An empty registry is a cleared target: the default phone's check
+        # stops the daemon without a restart, as before.
+        return self._check_default_target_config()
+
+    def _registry_changed(self, entries: tuple[devices.DeviceEntry, ...]) -> bool:
+        """Whether the saved phones, the default phone or an adapter changed."""
+        def shape(items):
+            return [
+                (entry.mac, entry.profile_id, entry.adapter, entry.default)
+                for entry in items
+            ]
+
+        return shape(entries) != shape(self._entries)
+
+    def _check_default_target_config(self) -> bool:
         mac, adapter = config.current_target()
         if not config.is_configured_mac(mac) and not config.is_configured_mac(
             config.IPHONE_MAC
@@ -2376,6 +2500,9 @@ class Daemon:
         # including after a healthy MAP/PBAP lifetime. Drop local session
         # state only; the D-Bus disconnect and the next open's stale cleanup
         # release whatever obexd still holds.
+        for link in self._secondary_links:
+            link.stop()
+        self._started_links.clear()
         self.obex_worker.shutdown(
             cleanup=self._cleanup_bluetooth_worker,
         )
@@ -2395,6 +2522,8 @@ class Daemon:
         if self._bus_name is not None:
             self.recovery.adapter.finish_shutdown()
         self.sessions.close_all(remove_remote=False)
+        for link in self._secondary_links:
+            link.close_sessions()
 
     def run(self) -> int:
         # `start()` must be inside the try.  A partially-completed startup can

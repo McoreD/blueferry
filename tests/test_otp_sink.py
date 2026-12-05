@@ -1009,7 +1009,7 @@ def test_queued_timestamp_query_does_not_access_a_replaced_session(
 
 @pytest.mark.parametrize("source", ["phone", "client", "popup", "stale_session"])
 def test_daemon_read_paths_cancel_pending_codes_immediately(make_daemon, monkeypatch, source):
-    from blueferry import daemon as daemon_module
+    from blueferry import device_link
     from blueferry.obex.sessions import ObexSession
 
     daemon = make_daemon()
@@ -1019,7 +1019,8 @@ def test_daemon_read_paths_cancel_pending_codes_immediately(make_daemon, monkeyp
     daemon.sessions.map = ObexSession("MAP", "/session")
     deferred = []
     daemon.read_receipts.defer = lambda session, handles: deferred.append((session, list(handles)))
-    monkeypatch.setattr(daemon_module, "mark_event_handles_read", lambda *args, **kwargs: False)
+    # The default phone's link marks its own stored events read.
+    monkeypatch.setattr(device_link, "mark_event_handles_read", lambda *args, **kwargs: False)
     sink.handle(_received(path="/session/message1"))
     if source == "phone":
         daemon._message_read("message1")

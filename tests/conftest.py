@@ -153,6 +153,8 @@ from blueferry import bus as bus_module  # noqa: E402
 # addresses here—not merely in a fixture—so GTK/Gio collection-time probes
 # cannot reach the desktop either.
 PRIVATE_BUS_ADDRESS_ENV = "BLUEFERRY_TEST_DBUS_ADDRESS"
+# The phone make_daemon configures; a locally administered test address.
+TEST_PHONE_MAC = "02:00:00:00:00:AA"
 _active_bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
 _expected_test_bus = os.environ.get(PRIVATE_BUS_ADDRESS_ENV)
 _running_private_suite = bool(
@@ -639,6 +641,11 @@ def make_daemon(isolated_state, monkeypatch):
     monkeypatch.setattr(worker_mod, "close_obex_worker_bus", lambda: None)
     monkeypatch.setattr(daemon_mod, "installed_release", lambda: "0.6.0-6")
     monkeypatch.setattr(daemon_mod, "installed_build_sha", lambda: None)
+    # A configured phone (the placeholder means "no phone"), so the default
+    # link gets the full feature set. Its registry is empty, which keeps the
+    # legacy single-phone store paths. A test of an unconfigured install sets
+    # config.IPHONE_MAC back to config.PLACEHOLDER_MAC before make().
+    monkeypatch.setattr(daemon_mod.config, "IPHONE_MAC", TEST_PHONE_MAC)
     built = []
 
     def make():

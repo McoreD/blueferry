@@ -708,10 +708,11 @@ def test_inbox_listing_stops_at_its_deadline(monkeypatch):
 def test_daemon_live_copy_of_a_backfilled_message_skips_history(make_daemon):
     instance = make_daemon()
     delivered = []
-    instance.events = SimpleNamespace(
+    # The default phone's link owns its dispatcher and backfill.
+    instance._default.events = SimpleNamespace(
         message=lambda event, persist=True: delivered.append(persist),
     )
-    instance.backfill = SimpleNamespace(live_message=lambda event: False)
+    instance._default.backfill = SimpleNamespace(live_message=lambda event: False)
     instance._map_message(SimpleNamespace(kind="sms_received"))
     assert delivered == [False]
 

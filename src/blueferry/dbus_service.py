@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import TYPE_CHECKING
 
 import dbus
 import dbus.exceptions
@@ -37,6 +38,9 @@ from blueferry.protocol import (
     MESSAGES_IFACE as IFACE,
 )
 
+if TYPE_CHECKING:
+    from blueferry.device_operations import DeviceOperations
+
 log = logging.getLogger(__name__)
 
 
@@ -48,7 +52,7 @@ class MessagesService(StrictObject):
         bus_name: dbus.service.BusName,
         sessions: SessionState,
         dependencies: BackendDependencies | None = None,
-        operations: BackendOperations | None = None,
+        operations: BackendOperations | DeviceOperations | None = None,
         caller_guard: CallerGuard | None = None,
     ) -> None:
         super().__init__(bus_name, OBJECT_PATH)

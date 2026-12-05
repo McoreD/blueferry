@@ -322,7 +322,11 @@ def test_enabled_daemon_keeps_photos_and_reports_content_free_status(
     daemon = make_daemon()
     assert _photo_rows() == 1
     assert daemon.photo_files is not None
-    assert daemon.events.contact_photo == daemon._contact_photo_path
+    # The default phone's dispatcher asks the daemon for each icon.
+    asked = []
+    monkeypatch.setattr(daemon, "_contact_photo_path", lambda address: asked.append(address))
+    daemon.events.contact_photo("+15551112222")
+    assert asked == ["+15551112222"]
     monkeypatch.setattr(daemon, "_controller_identity", lambda: {})
     status = daemon._status()
     assert status["contact_photos"] is True

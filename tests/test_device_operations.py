@@ -564,6 +564,28 @@ def test_device_management_is_delegated(router):
     assert router.router.reconnect_device(_SECOND_ID) == f"reconnect:{_SECOND_ID}"
 
 
+def test_device_removal_falls_back_to_the_synchronous_removal(router):
+    replies = []
+
+    router.router.remove_device_async(_SECOND_ID, replies.append, pytest.fail)
+
+    assert replies == [{"id": _SECOND_ID}]
+
+
+def test_device_removal_runs_asynchronously_when_the_daemon_can(router):
+    calls = []
+    router.management.remove_async = (
+        lambda identifier, reply, failure: calls.append(identifier) or reply({"id": identifier})
+    )
+    router.management.remove = lambda identifier: pytest.fail("removed synchronously")
+    replies = []
+
+    router.router.remove_device_async(_SECOND_ID, replies.append, pytest.fail)
+
+    assert calls == [_SECOND_ID]
+    assert replies == [{"id": _SECOND_ID}]
+
+
 def test_the_router_needs_a_default_phone():
     ops = _Operations()
     management = SimpleNamespace()
