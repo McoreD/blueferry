@@ -120,10 +120,8 @@ def _insert(
 
 def _open_database(path: Path | None = None) -> sqlite3.Connection:
     target = path or config.EVENTS_DB
-    if target.parent == config.STATE_DIR:
-        config.ensure_dirs()
-    else:
-        target.parent.mkdir(parents=True, exist_ok=True)
+    # Owner-only for the legacy layout and for every phone's own directory.
+    config.ensure_store_directory(target)
     with config.open_state_file(target, "a"):
         pass
     database = sqlite3.connect(target, timeout=5.0)

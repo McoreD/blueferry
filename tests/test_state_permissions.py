@@ -134,3 +134,73 @@ def test_delete_phone_storage_removes_only_that_phone(isolated_state):
     assert config.phone_state_dir(_PROFILE_ID).is_dir()
     assert not document.exists()
     assert config.delete_phone_storage(_SECOND_ID) == ()
+
+
+_SECONDARY_ID = "44444444-4444-4444-8444-444444444444"
+
+
+@pytest.fixture
+def loose_umask():
+    """The common desktop umask, under which a plain mkdir gives 0755."""
+    import os
+
+    previous = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+@pytest.mark.parametrize("store", ["events", "contacts", "calls"])
+def test_a_store_opened_first_creates_its_phone_directory_owner_only(
+    isolated_state, loose_umask, store,
+):
+    """A secondary phone never goes through the legacy migration."""
+    from blueferry import history
+    from blueferry.call_history_repository import CallHistoryRepository
+    from blueferry.contact_repository import ContactRepository
+
+    if store == "events":
+        history.append_event({"kind": "sms_received", "body": "hi"},
+                             path=config.phone_events_db(_SECONDARY_ID))
+    elif store == "contacts":
+        ContactRepository(path=config.phone_contacts_db(_SECONDARY_ID)).clear()
+    else:
+        CallHistoryRepository(None, path=config.phone_calls_db(_SECONDARY_ID))._open().close()
+
+    directory = config.phone_state_dir(_SECONDARY_ID)
+    assert _mode(config.STATE_DIR) == 0o700
+    assert _mode(directory.parent) == 0o700
+    assert _mode(directory) == 0o700
+
+
+def test_the_daemon_secures_every_phones_directory_before_its_stores_open(
+    make_daemon, monkeypatch, loose_umask,
+):
+    from blueferry import daemon as daemon_mod
+    from blueferry import devices
+
+    default_id = "11111111-1111-4111-8111-111111111111"
+    entries = (
+        devices.DeviceEntry("02:00:00:00:00:01", default_id, "hci0", True),
+        devices.DeviceEntry("02:00:00:00:00:02", _SECONDARY_ID, "hci0", False),
+    )
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", lambda: entries)
+    secured = []
+    real = config.ensure_phone_dirs
+    monkeypatch.setattr(
+        daemon_mod.config, "ensure_phone_dirs",
+        lambda profile_id: secured.append(profile_id) or real(profile_id),
+    )
+    link_class = daemon_mod.DeviceLink
+
+    def link(host, entry):
+        assert entry.profile_id in secured, "a store opened before its directory was secured"
+        return link_class(host, entry)
+
+    monkeypatch.setattr(daemon_mod, "DeviceLink", link)
+
+    make_daemon()
+
+    assert _SECONDARY_ID in secured
+    assert _mode(config.phone_state_dir(_SECONDARY_ID)) == 0o700

@@ -648,6 +648,22 @@ def ensure_phone_dirs(profile_id: str) -> Path:
     return directory
 
 
+def ensure_store_directory(path: Path) -> None:
+    """Create the directory a store file lives in before the store opens it.
+
+    The legacy state directory and every phone's directory are created
+    owner-only and repaired if they are not; any other directory (tests,
+    import and export tools) is only created.
+    """
+    parent = path.parent
+    if parent == STATE_DIR:
+        ensure_dirs()
+    elif parent.parent == STATE_DIR / PHONES_DIR_NAME and is_valid_profile_id(parent.name):
+        ensure_phone_dirs(parent.name)
+    else:
+        parent.mkdir(parents=True, exist_ok=True)
+
+
 def delete_phone_storage(profile_id: str) -> tuple[Path, ...]:
     """Erase one phone's state directory and settings document.
 
@@ -830,13 +846,10 @@ def open_state_file(path: Path, mode: str = "a"):
     pass an explicit opener instead so message content is never group- or
     world-readable even on first creation.
     """
-    if path.parent == STATE_DIR:
-        ensure_dirs()
-    else:
-        # Explicit alternate paths are used by tests and import/export tools.
-        # The file invariant still applies without mutating the configured
-        # runtime state directory as a side effect.
-        path.parent.mkdir(parents=True, exist_ok=True)
+    # Explicit alternate paths are used by tests and import/export tools.
+    # The file invariant still applies without mutating the configured
+    # runtime state directory as a side effect.
+    ensure_store_directory(path)
 
     def _opener(p, flags):
         nofollow = getattr(os, "O_NOFOLLOW", 0)

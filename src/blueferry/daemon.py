@@ -216,6 +216,14 @@ class Daemon:
                 # The legacy files stay where they are and the next start
                 # tries again; the phone's own directory may be unusable.
                 log.warning("could not move the legacy stores", exc_info=True)
+            for entry in self._entries:
+                # Owner-only before any of the phone's stores opens; only the
+                # default phone's directory comes from the migration above.
+                try:
+                    config.ensure_phone_dirs(entry.profile_id)
+                except (OSError, ValueError):
+                    # Its stores refuse to open in an unsafe directory.
+                    log.warning("could not secure a phone's directory", exc_info=True)
             links = [DeviceLink(self, entry) for entry in self._entries]
         else:
             links = [DeviceLink(self, devices.DeviceEntry(

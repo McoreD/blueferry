@@ -82,8 +82,8 @@ class CallHistoryRepository:
 
     def _open(self) -> sqlite3.Connection:
         target = self.path
-        if target.parent == config.STATE_DIR:
-            config.ensure_dirs()
+        # Owner-only for the legacy layout and for every phone's own directory.
+        config.ensure_store_directory(target)
         with config.open_state_file(target, "a"):
             pass
         connection = sqlite3.connect(target, timeout=5.0)

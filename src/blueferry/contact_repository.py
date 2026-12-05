@@ -147,12 +147,8 @@ def _stored_address_items(value: object) -> list[object] | tuple[object, ...]:
 
 def _open_db(path: Path | None = None) -> sqlite3.Connection:
     target = path or config.CONTACTS_DB
-    # The legacy file lives in the state directory that ensure_dirs() secures;
-    # a phone's directory was already secured by ensure_phone_dirs().
-    if target.parent == config.STATE_DIR:
-        config.ensure_dirs()
-    else:
-        target.parent.mkdir(parents=True, exist_ok=True)
+    # Owner-only for the legacy layout and for every phone's own directory.
+    config.ensure_store_directory(target)
     with config.open_state_file(target, "a"):
         pass
     connection = sqlite3.connect(target)
