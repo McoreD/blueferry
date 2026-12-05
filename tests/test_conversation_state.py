@@ -10,6 +10,7 @@ from blueferry.conversation_state import (
     ConversationState,
     ParticipantDraft,
     ReplyDisposition,
+    fetch_conversation_snapshot,
 )
 from blueferry.models import BackendStatus, Thread, ThreadMessage
 
@@ -430,3 +431,22 @@ def test_participant_draft_starts_from_known_addresses_and_hints_the_rest() -> N
     draft.remove("+15552222222")
     assert draft.recipients == ["+15551111111"]
     assert draft.hint == "Still needed: Son"
+
+
+def test_fetch_conversation_snapshot_passes_the_device_only_when_asked():
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        def status(self):
+            return BackendStatus(daemon=True)
+
+        def threads(self, limit=1000, device=None):
+            self.calls.append((limit, device))
+            return []
+
+    client = Client()
+    fetch_conversation_snapshot(client, limit=200)
+    fetch_conversation_snapshot(client, limit=200, device="")
+
+    assert client.calls == [(200, None), (200, "")]

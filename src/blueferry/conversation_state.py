@@ -30,11 +30,13 @@ class ConversationSnapshot:
 
 class SnapshotClient(Protocol):
     def status(self) -> BackendStatus: ...
-    def threads(self, limit: int = 1000) -> list[Thread]: ...
+    def threads(
+        self, limit: int = 1000, device: str | None = None,
+    ) -> list[Thread]: ...
 
 
 def fetch_conversation_snapshot(
-    client: SnapshotClient, *, limit: int = 1000,
+    client: SnapshotClient, *, limit: int = 1000, device: str | None = None,
 ) -> ConversationSnapshot:
     """Fetch each independently; None distinguishes failure from an empty result."""
     status_error = thread_error = ""
@@ -45,7 +47,12 @@ def fetch_conversation_snapshot(
     except BackendError as error:
         status_error = str(error)
     try:
-        threads = tuple(client.threads(limit))
+        # Pass the phone only when one was asked for, so a snapshot client
+        # written before multiple phones keeps answering.
+        threads = tuple(
+            client.threads(limit) if device is None
+            else client.threads(limit, device=device)
+        )
     except BackendError as error:
         thread_error = str(error)
     return ConversationSnapshot(status, threads, status_error, thread_error)

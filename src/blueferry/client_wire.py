@@ -74,6 +74,12 @@ def decode_events(value: object) -> list[EventRecord]:
     return [EventRecord.from_dict(item) for item in items if isinstance(item, Mapping)]
 
 
+def decode_devices(value: object) -> list[dict[str, Any]]:
+    """ListDevices: one object per phone, the default phone first."""
+    items = decode_json(value, list)
+    return [dict(item) for item in items if isinstance(item, Mapping)]
+
+
 def decode_contacts(value: object) -> list[tuple[str, str]]:
     items = decode_json(value, list)
     return [

@@ -12,6 +12,7 @@ from blueferry.client_wire import (
     decode_calls,
     decode_contact_records,
     decode_contacts,
+    decode_devices,
     decode_events,
     decode_json,
     decode_mapping,
@@ -61,6 +62,9 @@ _MISSING_API_ERRORS = frozenset({
     "org.freedesktop.DBus.Error.UnknownMethod",
     "org.freedesktop.DBus.Error.UnknownInterface",
 })
+_NO_DEVICES_MESSAGE = (
+    "the running backend does not support multiple phones; restart it after upgrading"
+)
 
 
 class BackendError(BlueFerryError):
@@ -295,10 +299,105 @@ class BackendClient:
             raise BackendError(error_message)
         return BackendStatus.from_dict(status)
 
-    def threads(self, limit: int = 1000) -> list[Thread]:
+    def _device_call(
+        self, method: str, fallback: str, device: str | None,
+        args: tuple[object, ...], *, timeout: float,
+    ) -> object:
+        """Call a device-scoped method, or the single-phone one.
+
+        The device is None for the default phone (the call older clients make),
+        an empty string for every phone and a profile id for one phone. A
+        daemon without the device methods answers from its one phone.
+        """
+        interface = self._iface(MESSAGES_IFACE)
+        if device is None:
+            return getattr(interface, fallback)(*args, timeout=timeout)
         try:
-            return decode_threads(self._iface(MESSAGES_IFACE).ListThreads(
-                dbus.UInt32(limit), timeout=SNAPSHOT_CALL_TIMEOUT_SEC,
+            return getattr(interface, method)(str(device), *args, timeout=timeout)
+        except dbus.exceptions.DBusException as error:
+            if error.get_dbus_name() not in _MISSING_API_ERRORS:
+                raise
+            return getattr(interface, fallback)(*args, timeout=timeout)
+
+    def devices(self) -> list[dict]:
+        """ListDevices: one object per phone, the default phone first."""
+        try:
+            return decode_devices(
+                self._iface(MESSAGES_IFACE).ListDevices(timeout=STATUS_CALL_TIMEOUT_SEC)
+            )
+        except dbus.exceptions.DBusException as error:
+            if error.get_dbus_name() not in _MISSING_API_ERRORS:
+                raise BackendError(str(error)) from error
+            return [self._single_phone()]
+        except ValueError as error:
+            raise BackendError(str(error)) from error
+
+    def _single_phone(self) -> dict:
+        """How a daemon without ListDevices reads: one default phone."""
+        status = self.status(check_compatibility=False)
+        return {
+            "id": status.phone_profile_id or "",
+            "mac": "",
+            "adapter": "",
+            "name": "",
+            "default": True,
+            "role": "default",
+            "bonded": bool(status.map or status.pbap),
+            "connected": bool(status.map or status.pbap),
+            "map": status.map,
+            "pbap": status.pbap,
+            "contacts": status.contacts,
+            "events": status.events,
+        }
+
+    def _device_action(
+        self, method: str, device: str, *, timeout: float = POLICY_CALL_TIMEOUT_SEC,
+    ) -> dict:
+        try:
+            return decode_mapping(
+                getattr(self._iface(MESSAGES_IFACE), method)(
+                    str(device), timeout=timeout
+                )
+            )
+        except dbus.exceptions.DBusException as error:
+            if error.get_dbus_name() in _MISSING_API_ERRORS:
+                raise BackendError(_NO_DEVICES_MESSAGE) from error
+            raise _backend_error(error) from error
+        except ValueError as error:
+            raise BackendError(str(error)) from error
+
+    def set_default_device(self, device: str) -> dict:
+        """SetDefaultDevice; the daemon restarts itself after answering."""
+        return self._device_action("SetDefaultDevice", device)
+
+    def remove_device(self, device: str) -> dict:
+        """RemoveDevice; the daemon restarts itself after answering.
+
+        The daemon removes the bond and the files on its serialized OBEX
+        worker, behind any transfer already queued there, and BlueZ may take
+        30 seconds to drop the bond, so wait as long as an OBEX call.
+        """
+        return self._device_action(
+            "RemoveDevice", device, timeout=OBEX_CALL_TIMEOUT_SEC,
+        )
+
+    def reconnect_device(self, device: str) -> str:
+        try:
+            return str(
+                self._iface(MESSAGES_IFACE).ReconnectDevice(
+                    str(device), timeout=POLICY_CALL_TIMEOUT_SEC
+                )
+            )
+        except dbus.exceptions.DBusException as error:
+            if error.get_dbus_name() in _MISSING_API_ERRORS:
+                raise BackendError(_NO_DEVICES_MESSAGE) from error
+            raise _backend_error(error) from error
+
+    def threads(self, limit: int = 1000, device: str | None = None) -> list[Thread]:
+        try:
+            return decode_threads(self._device_call(
+                "ListThreadsForDevice", "ListThreads", device,
+                (dbus.UInt32(limit),), timeout=SNAPSHOT_CALL_TIMEOUT_SEC,
             ))
         except (dbus.exceptions.DBusException, ValueError) as error:
             raise BackendError(str(error)) from error
@@ -320,30 +419,38 @@ class BackendClient:
         except dbus.exceptions.DBusException as error:
             raise _backend_error(error) from error
 
-    def events(self, kinds: list[str], limit: int = 1000) -> list[EventRecord]:
+    def events(
+        self, kinds: list[str], limit: int = 1000, device: str | None = None,
+    ) -> list[EventRecord]:
         try:
-            return decode_events(self._iface(MESSAGES_IFACE).ListEvents(
-                dbus.Array(kinds, signature="s"), dbus.UInt32(limit),
+            return decode_events(self._device_call(
+                "ListEventsForDevice", "ListEvents", device,
+                (dbus.Array(kinds, signature="s"), dbus.UInt32(limit)),
                 timeout=SNAPSHOT_CALL_TIMEOUT_SEC,
             ))
         except (dbus.exceptions.DBusException, ValueError) as error:
             raise BackendError(str(error)) from error
 
-    def find_contacts(self, query: str) -> list[tuple[str, str]]:
+    def find_contacts(
+        self, query: str, device: str | None = None,
+    ) -> list[tuple[str, str]]:
         try:
-            return decode_contacts(self._iface(MESSAGES_IFACE).FindContacts(
-                query, timeout=CONTACT_CALL_TIMEOUT_SEC
+            return decode_contacts(self._device_call(
+                "FindContactsForDevice", "FindContacts", device,
+                (query,), timeout=CONTACT_CALL_TIMEOUT_SEC,
             ))
         except (dbus.exceptions.DBusException, ValueError) as error:
             raise BackendError(str(error)) from error
 
     def list_contacts(
-        self, offset: int = 0, limit: int = MAX_CONTACT_PAGE
+        self, offset: int = 0, limit: int = MAX_CONTACT_PAGE,
+        device: str | None = None,
     ) -> list[tuple[str, list[str], list[str]]]:
         """One page of the cached phonebook, addresses grouped per person."""
         try:
-            return decode_contact_records(self._iface(MESSAGES_IFACE).ListContacts(
-                dbus.UInt32(offset), dbus.UInt32(limit),
+            return decode_contact_records(self._device_call(
+                "ListContactsForDevice", "ListContacts", device,
+                (dbus.UInt32(offset), dbus.UInt32(limit)),
                 timeout=CONTACT_CALL_TIMEOUT_SEC,
             ))
         except (dbus.exceptions.DBusException, ValueError) as error:
@@ -362,28 +469,32 @@ class BackendClient:
                 else str(error)
             ) from error
 
-    def search(self, query: str, limit: int = 20) -> dict:
+    def search(self, query: str, limit: int = 20, device: str | None = None) -> dict:
         """``Search``: conversations, messages, contacts and calls matching ``query``.
 
         Shape it with ``blueferry.search_view`` for display.
         """
         try:
-            return decode_mapping(self._iface(MESSAGES_IFACE).Search(
-                query, dbus.UInt32(max(0, limit)), timeout=SNAPSHOT_CALL_TIMEOUT_SEC,
+            return decode_mapping(self._device_call(
+                "SearchForDevice", "Search", device,
+                (query, dbus.UInt32(max(0, limit))),
+                timeout=SNAPSHOT_CALL_TIMEOUT_SEC,
             ))
         except (dbus.exceptions.DBusException, ValueError) as error:
             raise _search_error(error) from error
 
     def contact_cards(
         self, offset: int = 0, limit: int = MAX_CONTACT_PAGE, query: str = "",
+        device: str | None = None,
     ) -> dict:
         """``ListContactCards``: one page of cards with ids, optionally filtered.
 
         Shape it with ``blueferry.contacts_view`` for display.
         """
         try:
-            return decode_mapping(self._iface(MESSAGES_IFACE).ListContactCards(
-                dbus.UInt32(max(0, offset)), dbus.UInt32(max(0, limit)), query,
+            return decode_mapping(self._device_call(
+                "ListContactCardsForDevice", "ListContactCards", device,
+                (dbus.UInt32(max(0, offset)), dbus.UInt32(max(0, limit)), query),
                 timeout=CONTACT_CALL_TIMEOUT_SEC,
             ))
         except (dbus.exceptions.DBusException, ValueError) as error:

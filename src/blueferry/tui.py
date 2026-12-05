@@ -112,7 +112,9 @@ class _TetherClient(Protocol):
 class _Client(_TetherClient, Protocol):
     def status(self) -> BackendStatus: ...
 
-    def threads(self, limit: int = 1000) -> list[Thread]: ...
+    def threads(
+        self, limit: int = 1000, device: str | None = None,
+    ) -> list[Thread]: ...
 
     def send_to_thread(
         self, key: str, body: str, *, confirm_group: bool = False,

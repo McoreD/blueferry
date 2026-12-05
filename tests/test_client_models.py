@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 
+import dbus
 import pytest
 
 from blueferry.client import BackendClient, BackendError, CompatibilityCache
@@ -358,3 +359,190 @@ def test_search_and_contact_card_errors_keep_the_dbus_error_name() -> None:
     )
     with pytest.raises(ContactNotFoundError):
         client.contact("stale")
+
+
+_DEFAULT_ID = "11111111-1111-4111-8111-111111111111"
+_SECOND_ID = "22222222-2222-4222-8222-222222222222"
+
+
+def _missing_method():
+    return dbus.exceptions.DBusException(
+        "no such method", name="org.freedesktop.DBus.Error.UnknownMethod",
+    )
+
+
+def test_threads_for_one_phone_uses_the_device_method():
+    calls = []
+
+    class Messages(_Messages):
+        def ListThreadsForDevice(self, device, limit, **_kwargs):
+            calls.append((device, limit))
+            return json.dumps([{
+                "key": "dev:" + _SECOND_ID + "/address:email:test@example.com",
+                "name": "Test",
+                "recipients": ["test@example.com"],
+                "reply_ready": True,
+                "messages": [],
+                "device": _SECOND_ID,
+                "device_name": "Test iPhone",
+            }])
+
+    client = BackendClient(interface_factory=lambda _: Messages())
+    thread = client.threads(10, device=_SECOND_ID)[0]
+
+    assert calls == [(_SECOND_ID, 10)]
+    assert thread.device == _SECOND_ID
+    assert thread.device_name == "Test iPhone"
+
+
+def test_threads_without_a_device_keeps_the_single_phone_call():
+    calls = []
+
+    class Messages(_Messages):
+        def ListThreadsForDevice(self, *_args, **_kwargs):
+            calls.append("for-device")
+            return json.dumps([])
+
+    client = BackendClient(interface_factory=lambda _: Messages())
+
+    assert len(client.threads()) == 1
+    assert calls == []
+
+
+def test_an_older_daemon_answers_every_phone_from_its_one_phone():
+    class Messages(_Messages):
+        def ListThreadsForDevice(self, *_args, **_kwargs):
+            raise _missing_method()
+
+    client = BackendClient(interface_factory=lambda _: Messages())
+
+    assert len(client.threads(10, device="")) == 1
+
+
+def test_events_and_search_take_a_device():
+    calls = []
+
+    class Messages(_Messages):
+        def ListEventsForDevice(self, device, kinds, limit, **_kwargs):
+            calls.append(("events", device, list(kinds), limit))
+            return json.dumps([{
+                "kind": "ancs_notification",
+                "title": "Test",
+                "device": _SECOND_ID,
+                "device_name": "Test iPhone",
+            }])
+
+        def SearchForDevice(self, device, query, limit, **_kwargs):
+            calls.append(("search", device, query, limit))
+            return json.dumps({"query": query})
+
+    client = BackendClient(interface_factory=lambda _: Messages())
+    event = client.events(["ancs_notification"], 5, device=_SECOND_ID)[0]
+    assert client.search("ali", 20, device=_SECOND_ID) == {"query": "ali"}
+
+    assert event.device == _SECOND_ID
+    assert event.device_name == "Test iPhone"
+    assert calls == [
+        ("events", _SECOND_ID, ["ancs_notification"], 5),
+        ("search", _SECOND_ID, "ali", 20),
+    ]
+
+
+def test_devices_lists_every_phone():
+    class Messages(_Messages):
+        def ListDevices(self, **_kwargs):
+            return json.dumps([
+                {"id": _DEFAULT_ID, "name": "Test iPhone", "default": True},
+                {"id": _SECOND_ID, "name": "Second iPhone", "default": False},
+            ])
+
+    client = BackendClient(interface_factory=lambda _: Messages())
+
+    assert [phone["id"] for phone in client.devices()] == [_DEFAULT_ID, _SECOND_ID]
+
+
+def test_devices_reads_one_default_phone_from_an_older_daemon():
+    class Messages(_Messages):
+        def ListDevices(self, **_kwargs):
+            raise _missing_method()
+
+    client = BackendClient(interface_factory=lambda _: Messages())
+    phones = client.devices()
+
+    assert len(phones) == 1
+    assert phones[0]["default"] is True
+    assert phones[0]["role"] == "default"
+    assert phones[0]["map"] is False
+
+
+def test_status_reports_every_phone():
+    class Messages(_Messages):
+        def GetStatus(self, **_kwargs):
+            return json.dumps({
+                "daemon": True,
+                "api_version": MESSAGES_API_VERSION,
+                "default_device": _DEFAULT_ID,
+                "devices": [{"id": _DEFAULT_ID, "default": True}],
+            })
+
+    client = BackendClient(interface_factory=lambda _: Messages())
+    status = client.status()
+
+    assert status.default_device == _DEFAULT_ID
+    assert status.devices[0]["id"] == _DEFAULT_ID
+    assert status.to_dict()["devices"] == [{"id": _DEFAULT_ID, "default": True}]
+    assert status.to_dict()["default_device"] == _DEFAULT_ID
+
+
+def test_device_management_calls():
+    calls = []
+
+    class Messages(_Messages):
+        def SetDefaultDevice(self, device, **_kwargs):
+            calls.append(("set", device))
+            return json.dumps({"id": device})
+
+        def RemoveDevice(self, device, **_kwargs):
+            calls.append(("remove", device))
+            return json.dumps({"id": device})
+
+        def ReconnectDevice(self, device, **_kwargs):
+            calls.append(("reconnect", device))
+            return "paging"
+
+    client = BackendClient(interface_factory=lambda _: Messages())
+
+    assert client.set_default_device(_SECOND_ID) == {"id": _SECOND_ID}
+    assert client.remove_device(_SECOND_ID) == {"id": _SECOND_ID}
+    assert client.reconnect_device(_SECOND_ID) == "paging"
+    assert calls == [
+        ("set", _SECOND_ID), ("remove", _SECOND_ID), ("reconnect", _SECOND_ID),
+    ]
+
+
+def test_device_management_needs_a_newer_daemon():
+    class Messages(_Messages):
+        def SetDefaultDevice(self, *_args, **_kwargs):
+            raise _missing_method()
+
+    client = BackendClient(interface_factory=lambda _: Messages())
+
+    with pytest.raises(BackendError) as error:
+        client.set_default_device(_SECOND_ID)
+    assert "multiple phones" in str(error.value)
+
+
+def test_remove_device_waits_as_long_as_an_obex_call():
+    from blueferry.protocol import OBEX_CALL_TIMEOUT_SEC
+
+    timeouts = []
+
+    class Messages(_Messages):
+        def RemoveDevice(self, device, *, timeout, **_kwargs):
+            timeouts.append(timeout)
+            return json.dumps({"id": device})
+
+    client = BackendClient(interface_factory=lambda _: Messages())
+
+    assert client.remove_device(_SECOND_ID) == {"id": _SECOND_ID}
+    assert timeouts == [OBEX_CALL_TIMEOUT_SEC]

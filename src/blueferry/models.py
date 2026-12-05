@@ -131,6 +131,10 @@ class BackendStatus:
     # "on", "off", or "unknown" while settings.json can't be read; None when
     # the daemon predates the key.
     contact_photos_state: str | None = None
+    # One object per phone, as ListDevices reports it; empty for a daemon
+    # that predates multiple phones.
+    devices: tuple[Mapping[str, Any], ...] = ()
+    default_device: str = ""
     extra: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     @property
@@ -184,6 +188,8 @@ class BackendStatus:
             "phone_profile_id",
             "contact_photos",
             "contact_photos_state",
+            "devices",
+            "default_device",
         }
         return cls(
             daemon=_bool(value.get("daemon")),
@@ -233,6 +239,14 @@ class BackendStatus:
                 _bool(value["contact_photos"]) if "contact_photos" in value else None
             ),
             contact_photos_state=_contact_photos_state(value.get("contact_photos_state")),
+            devices=tuple(
+                dict(item)
+                for item in value.get("devices", ())
+                if isinstance(item, Mapping)
+            )
+            if isinstance(value.get("devices"), list | tuple)
+            else (),
+            default_device=_str(value.get("default_device")),
             extra={key: item for key, item in value.items() if key not in known},
         )
 
@@ -295,6 +309,8 @@ class BackendStatus:
             "phone_signal_strength": self.phone_signal_strength,
             "phone_network_name": self.phone_network_name,
             "phone_network_status": self.phone_network_status,
+            "devices": [dict(item) for item in self.devices],
+            "default_device": self.default_device,
         }
 
 
@@ -546,6 +562,8 @@ class Thread:
     roster_warning_id: str = ""
     starred: bool = False
     group_confirmed: bool = False
+    device: str = ""
+    device_name: str = ""
     extra: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -572,6 +590,8 @@ class Thread:
             "group_confirmed",
             "can_compose",
             "participant_draft",
+            "device",
+            "device_name",
         }
         raw_recipients = value.get("recipients")
         raw_messages = value.get("messages")
@@ -597,6 +617,8 @@ class Thread:
             roster_warning_id=_str(value.get("roster_warning_id")),
             starred=_bool(value.get("starred")),
             group_confirmed=_bool(value.get("group_confirmed")),
+            device=_str(value.get("device")),
+            device_name=_str(value.get("device_name")),
             extra={key: item for key, item in value.items() if key not in known},
         )
 
@@ -691,6 +713,8 @@ class Thread:
             "roster_warning_key": self.roster_warning_key,
             "starred": self.starred,
             "group_confirmed": self.group_confirmed,
+            "device": self.device,
+            "device_name": self.device_name,
             "can_compose": self.can_compose,
             "participant_draft": [
                 {"name": name, "address": address}
@@ -723,6 +747,14 @@ class EventRecord:
     def app_name(self) -> str:
         value = self.data.get("app_name") or self.data.get("app_id")
         return _str(value, "Notification")
+
+    @property
+    def device(self) -> str:
+        return _str(self.data.get("device"))
+
+    @property
+    def device_name(self) -> str:
+        return _str(self.data.get("device_name"))
 
     def to_dict(self) -> dict[str, Any]:
         return dict(self.data)
