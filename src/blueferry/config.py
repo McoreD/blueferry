@@ -634,6 +634,9 @@ def ensure_phone_dirs(profile_id: str) -> Path:
         ensure_dirs()
         return STATE_DIR
     directory = phone_state_dir(profile_id)
+    # Each level in turn, so a missing state directory is never created with
+    # the default mode on the way to the phone's own.
+    _secure_state_directory(STATE_DIR)
     _secure_state_directory(STATE_DIR / PHONES_DIR_NAME)
     _secure_state_directory(directory)
     for path in (

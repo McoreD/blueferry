@@ -95,6 +95,7 @@ def test_phone_state_directory_is_owner_only(isolated_state):
     directory = config.ensure_phone_dirs(_PROFILE_ID)
 
     assert directory == config.STATE_DIR / "phones" / _PROFILE_ID
+    assert _mode(config.STATE_DIR) == 0o700
     assert _mode(config.STATE_DIR / "phones") == 0o700
     assert _mode(directory) == 0o700
     assert config.phone_events_db(_PROFILE_ID) == directory / "events.sqlite"
