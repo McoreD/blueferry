@@ -798,7 +798,7 @@ def test_notifier_without_a_bus_is_inert() -> None:
 class _SqliteSink:
     name = "sqlite"
 
-    def __init__(self, *, storage=None) -> None:
+    def __init__(self, path=None, *, storage=None) -> None:
         pass
 
     def handle(self, _event) -> None:

@@ -67,7 +67,7 @@ class _Bus:
 class _SqliteSink:
     name = "sqlite"
 
-    def __init__(self, *, storage=None) -> None:
+    def __init__(self, path=None, *, storage=None) -> None:
         self.storage = storage
 
     def handle(self, _event) -> None:

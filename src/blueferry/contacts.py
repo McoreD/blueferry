@@ -346,9 +346,11 @@ def _parse_vcard_entries(
     return out
 
 
-def clear_contact_cache(*, discard_damaged: bool = False) -> None:
+def clear_contact_cache(
+    *, discard_damaged: bool = False, path: Path | None = None,
+) -> None:
     """Erase every retained contact representation."""
-    ContactRepository().clear(discard_damaged=discard_damaged)
+    ContactRepository(path=path).clear(discard_damaged=discard_damaged)
 
 
 # ---- PBAP pull ----------------------------------------------------------
@@ -482,6 +484,7 @@ def pull_phonebook(
     max_contacts: int = 65535,
     storage: StorageSecurity | None = None,
     photos: bool | None = None,
+    path: Path | None = None,
 ) -> int:
     """Pull the iPhone's main phonebook over PBAP and return contact count.
 
@@ -515,7 +518,7 @@ def pull_phonebook(
                 len(entries), sum(photo is not None for _record, photo in entries),
                 size, stats.summary(),
             )
-            return ContactRepository(storage).replace(
+            return ContactRepository(storage, path=path).replace(
                 [record for record, _photo in entries],
                 photos=[photo for _record, photo in entries],
                 details=details,
@@ -529,7 +532,7 @@ def pull_phonebook(
         )
     log.info("parsed %d contacts from %d bytes", len(parsed), size)
 
-    return ContactRepository(storage).replace(parsed, details=card_details)
+    return ContactRepository(storage, path=path).replace(parsed, details=card_details)
 
 
 # ---- Lookup -------------------------------------------------------------
@@ -614,12 +617,14 @@ class ContactsResolver:
         storage: StorageSecurity | None = None,
         strict: bool = False,
         photos: Callable[[], bool] | None = None,
+        path: Path | None = None,
     ) -> None:
         self.storage = storage
+        self._path = path
         # Whether to load photo references; the daemon passes its saved
         # setting, everything else uses the local.env seed.
         self._photos = photos or (lambda: bool(config.CONTACT_PHOTOS))
-        self._repository = ContactRepository(storage)
+        self._repository = ContactRepository(storage, path=path)
         self._mem: dict[str, set[str]] = {}
         self._records: list[ContactRecord] = []
         self.photo_revision = 0
@@ -751,7 +756,9 @@ class ContactsResolver:
 
     def refresh(self) -> int:
         """Replace the cache only after a successful read; propagate failures."""
-        prepared = ContactsResolver(storage=self.storage, strict=True, photos=self._photos)
+        prepared = ContactsResolver(
+            storage=self.storage, strict=True, photos=self._photos, path=self._path,
+        )
         self.adopt_cache(prepared)
         return self.count()
 

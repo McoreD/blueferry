@@ -12,6 +12,7 @@ import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Protocol
 
 from blueferry.call_history import CallRecord, call_entry_id, resolve_contact_name
@@ -355,6 +356,10 @@ class BackendDependencies:
     confirmed_groups: ConfirmedGroups | None = None
     group_routes: GroupRoutes | None = None
     storage: StorageSecurity | None = None
+    # One phone's stores; None means the shared legacy paths.
+    events_path: Path | None = None
+    contacts_path: Path | None = None
+    calls_path: Path | None = None
     prepare_storage: Callable[[StorageSecurity], Any] | None = None
     on_storage_prepared: Callable[[Any], None] | None = None
     on_storage_changed: Callable[[], None] | None = None
@@ -409,9 +414,12 @@ class BackendOperations:
                 limit=None if self._starred_keys() else MAX_CONVERSATION_EVENTS,
                 max_body_chars=MAX_THREAD_BODY_CHARS,
                 storage=self.dependencies.storage,
+                path=self.dependencies.events_path,
             ),
             self._build_conversations,
-            revision=lambda: history_revision(storage=self.dependencies.storage),
+            revision=lambda: history_revision(
+                storage=self.dependencies.storage, path=self.dependencies.events_path,
+            ),
         )
         # Folded bodies of the current projection, kept in memory between
         # searches; replaced once the projection changes.
@@ -454,6 +462,7 @@ class BackendOperations:
                     events = read_events(
                         limit=None if stars else MAX_CONVERSATION_EVENTS,
                         max_body_chars=MAX_THREAD_BODY_CHARS, storage=reader,
+                        path=self.dependencies.events_path,
                     )
                     if reader is not None and reader.status.state == "error":
                         raise CorruptStorageError(reader.status.detail)
@@ -707,6 +716,7 @@ class BackendOperations:
             limit=bounded,
             max_body_chars=MAX_THREAD_BODY_CHARS,
             storage=self.dependencies.storage,
+            path=self.dependencies.events_path,
         )
 
     def list_threads(self, limit: int) -> list[dict]:
@@ -865,7 +875,9 @@ class BackendOperations:
         storage = self.dependencies.storage
         if storage is not None and not storage.status.can_write:
             raise NotReadyError(storage.status.detail)
-        updated = mark_event_handles_read(handles, storage=storage)
+        updated = mark_event_handles_read(
+            handles, storage=storage, path=self.dependencies.events_path,
+        )
         self._conversations.invalidate()
         defer = self.dependencies.defer_mark_read
         if self.sessions.map is not None and defer is not None:
@@ -1062,7 +1074,7 @@ class BackendOperations:
         return (
             self._conversations.generation,
             storage.revision if storage is not None else 0,
-            history_revision(storage=storage),
+            history_revision(storage=storage, path=self.dependencies.events_path),
         )
 
     @staticmethod
@@ -1363,7 +1375,7 @@ class BackendOperations:
             raise ConfirmationRequiredError(
                 "history deletion requires explicit confirmation"
             )
-        clear_events()
+        clear_events(path=self.dependencies.events_path)
         self._clear_call_history()
         if self.dependencies.notification_log is not None:
             self.dependencies.notification_log.clear()
@@ -1381,7 +1393,9 @@ class BackendOperations:
         if history is not None:
             history.clear(discard_damaged=discard_damaged)
         else:
-            clear_call_history(discard_damaged=discard_damaged)
+            clear_call_history(
+                discard_damaged=discard_damaged, path=self.dependencies.calls_path,
+            )
 
     def _current_call_history(self) -> CallHistory | None:
         provider = self.dependencies.call_history
@@ -1395,6 +1409,7 @@ class BackendOperations:
         resolved = self._resolve_deletion(
             selected, self.dependencies.storage,
             self.dependencies.contacts, self._group_routes(),
+            path=self.dependencies.events_path,
         )
         return self._commit_deletion(selected, preference_keys, resolved)
 
@@ -1477,7 +1492,9 @@ class BackendOperations:
     def _conversation_version(self) -> tuple[int, tuple[int, ...]]:
         return (
             self._conversations.generation,
-            history_revision(storage=self.dependencies.storage),
+            history_revision(
+                storage=self.dependencies.storage, path=self.dependencies.events_path,
+            ),
         )
 
     def _plan_deletion(
@@ -1528,10 +1545,13 @@ class BackendOperations:
         resolver = contacts.snapshot() if contacts is not None else None
         storage = self.dependencies.storage
         reader = storage.snapshot() if storage is not None else None
+        events_path = self.dependencies.events_path
 
         def resolve() -> tuple[set[int], set[str]]:
             try:
-                resolved = self._resolve_deletion(selected, reader, resolver, routes)
+                resolved = self._resolve_deletion(
+                    selected, reader, resolver, routes, path=events_path,
+                )
                 if reader is not None and reader.status.state == "error":
                     raise CorruptStorageError(reader.status.detail)
                 return resolved
@@ -1545,12 +1565,13 @@ class BackendOperations:
     def _resolve_deletion(
         selected: list[str], storage: StorageSecurity | None,
         contacts: ContactIndex | None, routes: Sequence[dict],
+        *, path: Path | None = None,
     ) -> tuple[set[int], set[str]]:
         """Return the archive rows and group keys a deletion must erase."""
         try:
             # Anchor the visible projection before replaying the full archive.
             recent_rows = read_event_rows(
-                limit=MAX_CONVERSATION_EVENTS, storage=storage
+                limit=MAX_CONVERSATION_EVENTS, storage=storage, path=path,
             )
             recent = correlate_group_events([
                 {
@@ -1577,7 +1598,7 @@ class BackendOperations:
                     if isinstance(correlated_id, int)
                 )
 
-            all_rows = read_event_rows(storage=storage)
+            all_rows = read_event_rows(storage=storage, path=path)
             correlated = correlate_group_events([
                 {
                     **event,
@@ -1663,7 +1684,10 @@ class BackendOperations:
                     "selected conversations no longer exist in local history"
                 )
             # A later reconnect must not fetch the deleted messages again.
-            if delete_event_rows(event_ids, storage=storage, raise_floor=True) == 0:
+            if delete_event_rows(
+                event_ids, storage=storage, raise_floor=True,
+                path=self.dependencies.events_path,
+            ) == 0:
                 raise NotFoundError(
                     "selected conversations no longer exist in local history"
                 )
@@ -1710,8 +1734,10 @@ class BackendOperations:
 
         ``discard_damaged`` deletes databases SQLite cannot read, for a reset.
         """
-        clear_events(discard_damaged=discard_damaged)
-        clear_contact_cache(discard_damaged=discard_damaged)
+        clear_events(path=self.dependencies.events_path, discard_damaged=discard_damaged)
+        clear_contact_cache(
+            discard_damaged=discard_damaged, path=self.dependencies.contacts_path,
+        )
         self._clear_call_history(discard_damaged=discard_damaged)
         if self.dependencies.starred_threads is not None:
             self.dependencies.starred_threads.clear()

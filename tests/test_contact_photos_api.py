@@ -221,7 +221,7 @@ def test_dispatcher_passes_the_photo_provider_only_when_enabled(monkeypatch) -> 
     class _Sqlite:
         name = "sqlite"
 
-        def __init__(self, **_kwargs):
+        def __init__(self, _path=None, **_kwargs):
             pass
 
     class _Bus:

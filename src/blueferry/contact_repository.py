@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Sequence
 from contextlib import closing
+from pathlib import Path
 
 from blueferry import config
 from blueferry.contact_details import EMPTY as EMPTY_DETAILS
@@ -125,10 +126,13 @@ def _has_photo_table(connection: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
-def _open_read_only(*, timeout: float) -> sqlite3.Connection:
+def _open_read_only(
+    *, timeout: float, path: Path | None = None,
+) -> sqlite3.Connection:
     """Open the existing cache without creating files or running the schema."""
+    target = path or config.CONTACTS_DB
     return sqlite3.connect(
-        f"{config.CONTACTS_DB.resolve().as_uri()}?mode=ro",
+        f"{target.resolve().as_uri()}?mode=ro",
         uri=True,
         timeout=timeout,
     )
@@ -141,11 +145,17 @@ def _stored_address_items(value: object) -> list[object] | tuple[object, ...]:
     return value[:MAX_CONTACT_ADDRESSES_PER_CARD]
 
 
-def _open_db() -> sqlite3.Connection:
-    config.ensure_dirs()
-    with config.open_state_file(config.CONTACTS_DB, "a"):
+def _open_db(path: Path | None = None) -> sqlite3.Connection:
+    target = path or config.CONTACTS_DB
+    # The legacy file lives in the state directory that ensure_dirs() secures;
+    # a phone's directory was already secured by ensure_phone_dirs().
+    if target.parent == config.STATE_DIR:
+        config.ensure_dirs()
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    with config.open_state_file(target, "a"):
         pass
-    connection = sqlite3.connect(config.CONTACTS_DB)
+    connection = sqlite3.connect(target)
     try:
         connection.executescript(_SCHEMA)
         return connection
@@ -157,8 +167,11 @@ def _open_db() -> sqlite3.Connection:
 class ContactRepository:
     """Replace and load one policy-aware contact cache."""
 
-    def __init__(self, storage: StorageSecurity | None = None) -> None:
+    def __init__(
+        self, storage: StorageSecurity | None = None, *, path: Path | None = None,
+    ) -> None:
         self.storage = storage
+        self.path = path or config.CONTACTS_DB
 
     @staticmethod
     def _delete_all(connection: sqlite3.Connection) -> None:
@@ -173,7 +186,7 @@ class ContactRepository:
         """Erase the cache; ``discard_damaged`` deletes a file SQLite can't read."""
         with _STORE_LOCK:
             try:
-                with closing(_open_db()) as connection:
+                with closing(_open_db(self.path)) as connection:
                     connection.execute("PRAGMA secure_delete = ON")
                     with connection:
                         self._delete_all(connection)
@@ -181,7 +194,7 @@ class ContactRepository:
             except sqlite3.DatabaseError as error:
                 if not discard_damaged or not is_damaged(error):
                     raise
-                remove_database(config.CONTACTS_DB)
+                remove_database(self.path)
 
     def clear_photos(self) -> bool:
         """Erase retained photos only; return whether any existed.
@@ -191,10 +204,10 @@ class ContactRepository:
         profile without stored photos (including one that never enabled the
         option) is not written to, and a missing database is not created.
         """
-        if not config.CONTACTS_DB.exists():
+        if not self.path.exists():
             return False
         try:
-            with closing(_open_read_only(timeout=5.0)) as reader:
+            with closing(_open_read_only(timeout=5.0, path=self.path)) as reader:
                 if not _has_photo_table(reader) or reader.execute(
                     "SELECT NOT EXISTS (SELECT 1 FROM contact_photos)"
                 ).fetchone()[0]:
@@ -203,7 +216,7 @@ class ContactRepository:
             # E.g. a hot journal only a writer can roll back: fall through to
             # the writable path, which recovers it and then checks again.
             log.debug("read-only photo check failed: %s", error)
-        with closing(_open_db()) as connection:
+        with closing(_open_db(self.path)) as connection:
             if not _has_photo_table(connection) or connection.execute(
                 "SELECT NOT EXISTS (SELECT 1 FROM contact_photos)"
             ).fetchone()[0]:
@@ -231,7 +244,7 @@ class ContactRepository:
         """
         now = time.time()
         keep_details = self._keeps_details()
-        with _STORE_LOCK, closing(_open_db()) as connection:
+        with _STORE_LOCK, closing(_open_db(self.path)) as connection:
             connection.execute("PRAGMA secure_delete = ON")
             with connection:
                 self._delete_all(connection)
@@ -408,7 +421,7 @@ class ContactRepository:
         if self.storage is not None and not self.storage.status.can_read:
             return []
         try:
-            with closing(_open_db()) as connection:
+            with closing(_open_db(self.path)) as connection:
                 if self.storage is None:
                     return [
                         (record, None, EMPTY_DETAILS)
@@ -460,11 +473,13 @@ class ContactRepository:
             not selected
             or self.storage is None
             or not self.storage.status.can_read
-            or not config.CONTACTS_DB.exists()
+            or not self.path.exists()
         ):
             return {}
         try:
-            with closing(_open_read_only(timeout=_PHOTO_READ_TIMEOUT_SECONDS)) as connection:
+            with closing(_open_read_only(
+                timeout=_PHOTO_READ_TIMEOUT_SECONDS, path=self.path,
+            )) as connection:
                 if not _has_photo_table(connection):
                     return {}
                 rows = [

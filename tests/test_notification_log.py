@@ -90,7 +90,7 @@ def test_list_notifications_bounds_limit_and_clear_history_empties_it(monkeypatc
     result = operations.list_notifications(0)
     assert result["enabled"] is True and result["content"] is True
     assert len(result["notifications"]) == 1  # type: ignore[arg-type]
-    monkeypatch.setattr("blueferry.backend_operations.clear_events", lambda: None)
+    monkeypatch.setattr("blueferry.backend_operations.clear_events", lambda **_kwargs: None)
     monkeypatch.setattr(operations, "_clear_call_history", lambda: None)
     operations.clear_history(True)
     assert operations.list_notifications(10)["notifications"] == []

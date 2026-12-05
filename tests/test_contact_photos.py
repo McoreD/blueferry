@@ -1305,7 +1305,7 @@ def test_photo_table_creation_does_not_commit_a_failed_replacement(storage, monk
             self._check(sql)
             return super().executescript(sql)
 
-    def spy_open():
+    def spy_open(_path=None):
         connection = sqlite3.connect(config.CONTACTS_DB, factory=_Spy)
         connection.executescript(contact_repository._SCHEMA)
         return connection

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from gi.repository import GLib
@@ -52,12 +53,15 @@ class ContactSync:
         schedule: Callable[[int, Callable[[], bool]], int] | None = None,
         cancel: Callable[[int], object] | None = None,
         photos: Callable[[], bool | None] | None = None,
+        path: Path | None = None,
     ) -> None:
         self._sessions = sessions
         # The daemon's contact-photo setting, read when a pull is queued;
         # ``None`` while settings.json can't be read.
         self._photos = photos
         self._storage = storage
+        # One phone's contact cache; None means the shared legacy path.
+        self._path = path
         self._contacts = contacts
         self._submit = submit
         self._on_refreshed = on_refreshed
@@ -184,6 +188,8 @@ class ContactSync:
         storage = self._storage.snapshot(follow=True)
         pull = self._pull or contacts_module.pull_phonebook
         options = {} if photos is None else {"photos": photos}
+        if self._path is not None:
+            options["path"] = self._path
         photos_revision = self._photos_revision
 
         def download() -> int:
@@ -235,7 +241,7 @@ class ContactSync:
             # longer current. It is only a cache of the phone's contacts, so
             # erase it and download again rather than keep unreadable or
             # under-protected rows.
-            clear_contact_cache()
+            clear_contact_cache(path=self._path)
             self._contacts.refresh()
             self._initial_sync_done = False
             raise StorageChangedDuringSync(

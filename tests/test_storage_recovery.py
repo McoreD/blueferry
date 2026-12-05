@@ -697,8 +697,8 @@ def test_reset_waits_for_a_contact_sync_that_has_the_cache_open(monkeypatch):
         def __exit__(self, *exc_info):
             real_lock.release()
 
-    def open_db():
-        connection = real_open()
+    def open_db(path=None):
+        connection = real_open(path)
         if threading.current_thread() is not reset_thread:
             # Connected but not yet writing: the window the reset must respect.
             opened.set()

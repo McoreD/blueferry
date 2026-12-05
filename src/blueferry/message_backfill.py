@@ -22,6 +22,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from blueferry import config
@@ -324,17 +325,20 @@ def history_enabled(storage: StorageSecurity) -> bool:
 
 
 def collect_history(
-    storage: StorageSecurity,
+    storage: StorageSecurity, *, path: Path | None = None,
 ) -> tuple[list[dict], datetime | None]:
     """Stored received messages and the erase floor, on the OBEX worker."""
     if not history_enabled(storage):
         raise RuntimeError("message history is not available")
-    return read_events(kinds={"sms_received"}, storage=storage), backfill_floor()
+    return (
+        read_events(kinds={"sms_received"}, storage=storage, path=path),
+        backfill_floor(path=path),
+    )
 
 
 def store_backfill(
     storage: StorageSecurity, payloads: list[dict], read_handles: list[str],
-    floor: datetime | None,
+    floor: datetime | None, *, path: Path | None = None,
 ) -> bool:
     """Persist missed messages in one transaction, on the OBEX worker.
 
@@ -346,11 +350,11 @@ def store_backfill(
         raise RuntimeError("message history is not available")
     changed = False
     if payloads:
-        append_events(payloads, storage=storage, floor=floor)
+        append_events(payloads, storage=storage, floor=floor, path=path)
         changed = True
         # The count and size ceilings; every payload is inside retention.
-        prune_events(storage=storage, expire_by_age=False)
-    if read_handles and mark_event_handles_read(read_handles, storage=storage):
+        prune_events(storage=storage, expire_by_age=False, path=path)
+    if read_handles and mark_event_handles_read(read_handles, storage=storage, path=path):
         changed = True
     return changed
 

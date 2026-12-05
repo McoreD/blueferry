@@ -7,6 +7,7 @@ import logging
 from collections import OrderedDict
 from collections.abc import Callable
 from hashlib import blake2b
+from pathlib import Path
 
 from gi.repository import GLib
 
@@ -73,6 +74,7 @@ class EventDispatcher:
         contacts_only_notifications=None,
         notification_open_target=None,
         storage=None,
+        history_path: Path | None = None,
         on_incoming_message=None,
         contact_photo: Callable[[str | None], str | None] | None = None,
         perform_ancs_action=None,
@@ -97,6 +99,8 @@ class EventDispatcher:
         self.contacts_only_notifications = contacts_only_notifications
         self.notification_open_target = notification_open_target
         self.storage = storage
+        # One phone's history; None means the shared legacy path.
+        self.history_path = history_path
         self.on_incoming_message = on_incoming_message
         self.contact_photo = contact_photo
         self.perform_ancs_action = perform_ancs_action
@@ -126,7 +130,7 @@ class EventDispatcher:
     def setup(self) -> None:
         if self._setup_complete:
             return
-        self.sinks.append(SqliteSink(storage=self.storage))
+        self.sinks.append(SqliteSink(self.history_path, storage=self.storage))
         self._setup_complete = True
         self._watch_notification_owner()
         self._ensure_libnotify_sink()

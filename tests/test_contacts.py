@@ -172,7 +172,7 @@ def test_phonebook_pull_selects_pb_with_pbap_filters_and_private_name(
     monkeypatch.setattr(contacts, "wait_for_transfer", lambda *_a, **_k: "complete")
     monkeypatch.setattr(
         contacts, "ContactRepository",
-        lambda _storage: SimpleNamespace(replace=lambda records, **_kwargs: stored.extend(records) or 1),
+        lambda _storage, **_kwargs: SimpleNamespace(replace=lambda records, **_kwargs: stored.extend(records) or 1),
     )
 
     assert contacts.pull_phonebook(SimpleNamespace(pbap_path="/pbap"), max_contacts=10) == 1

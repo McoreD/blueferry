@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from blueferry.call_history import CallRecord
 from blueferry.call_history_repository import CallHistoryRepository, clear_call_history
@@ -34,58 +35,70 @@ class PreparedStorage:
 
 def prepare_storage(
     storage: StorageSecurity, *, photos: Callable[[], bool] | None = None,
+    events_path: Path | None = None, contacts_path: Path | None = None,
+    calls_path: Path | None = None, settings_path: Path | None = None,
 ) -> PreparedStorage:
     """Use only the request's private key snapshot, never the live daemon state.
 
     ``photos`` is the daemon's contact-photo setting for the prepared cache.
+    The four paths name one phone's stores; each defaults to the shared
+    legacy path. Muted apps and pinned notifications stay global, so they
+    keep reading ``storage.settings_path``.
     """
-    StarredThreadsStore(storage.settings_path, storage=storage).migrate()
+    settings = settings_path or storage.settings_path
+    StarredThreadsStore(settings, storage=storage).migrate()
     MutedAppsStore(storage.settings_path, storage=storage).migrate()
-    ConfirmedGroupsStore(storage.settings_path, storage=storage).migrate()
+    ConfirmedGroupsStore(settings, storage=storage).migrate()
     PinnedNotificationsStore(storage.settings_path, storage=storage).migrate()
-    routes = GroupRoutesStore(storage.settings_path, storage=storage)
+    routes = GroupRoutesStore(settings, storage=storage)
     routes.migrate()
     calls: list[CallRecord] = []
     if storage.status.policy == NO_STORAGE:
-        clear_events()
-        clear_contact_cache()
-        clear_call_history()
+        clear_events(path=events_path)
+        clear_contact_cache(path=contacts_path)
+        clear_call_history(path=calls_path)
     elif storage.status.can_read:
-        scrub_unprotected_events(storage=storage)
+        scrub_unprotected_events(storage=storage, path=events_path)
         # Before pruning: retention must not discard a roster still in use.
-        _move_group_routes_out_of_history(storage, routes)
-        prune_events(storage=storage)
-        minimize_ancs_history(storage=storage)
-        calls = _prepare_call_history(storage)
-    contacts = ContactsResolver(storage=storage, strict=True, photos=photos)
-    has_messages = bool(read_events(kinds={"sms_received"}, limit=1, storage=storage))
+        _move_group_routes_out_of_history(storage, routes, events_path)
+        prune_events(storage=storage, path=events_path)
+        minimize_ancs_history(storage=storage, path=events_path)
+        calls = _prepare_call_history(storage, calls_path)
+    contacts = ContactsResolver(
+        storage=storage, strict=True, photos=photos, path=contacts_path,
+    )
+    has_messages = bool(read_events(
+        kinds={"sms_received"}, limit=1, storage=storage, path=events_path,
+    ))
     if storage.status.state == "error":
         raise CorruptStorageError(storage.status.detail)
     return PreparedStorage(contacts, has_messages, calls)
 
 
-def _prepare_call_history(storage: StorageSecurity) -> list[CallRecord]:
+def _prepare_call_history(
+    storage: StorageSecurity, path: Path | None = None,
+) -> list[CallRecord]:
     """Apply retention to the call mirror, or erase it once the feature is off."""
     if not call_history_enabled():
         # Turning the opt-in off must not leave who-called-whom on disk.
-        clear_call_history()
+        clear_call_history(path=path)
         return []
-    repository = CallHistoryRepository(storage)
+    repository = CallHistoryRepository(storage, path=path)
     repository.prune()
     return repository.load()
 
 
 def _move_group_routes_out_of_history(
-    storage: StorageSecurity, routes: GroupRoutesStore,
+    storage: StorageSecurity, routes: GroupRoutesStore, path: Path | None = None,
 ) -> None:
     """Adopt rosters that older releases saved as history events."""
     if not storage.status.can_write:
         return
     legacy = [
-        (event_id, event) for event_id, event in read_event_rows(storage=storage)
+        (event_id, event) for event_id, event in read_event_rows(storage=storage, path=path)
         if event.get("kind") == "group_route"
     ]
     if not legacy:
         return
     routes.add_missing(event for _event_id, event in legacy)
-    delete_event_rows((event_id for event_id, _event in legacy), storage=storage)
+    delete_event_rows((event_id for event_id, _event in legacy), storage=storage, path=path)
