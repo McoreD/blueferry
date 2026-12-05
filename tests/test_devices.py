@@ -494,10 +494,49 @@ def test_remove_device_and_storage_keeps_a_folder_another_phone_names(
         devices.DeviceEntry("02:00:00:00:00:02", _SECOND_ID, "hci0", False),
         devices.DeviceEntry("02:00:00:00:00:03", _SECOND_ID, "hci0", False),
     )
-    monkeypatch.setattr(devices, "parse_registry", lambda *_args, **_kwargs: shared)
+    monkeypatch.setattr(devices, "_parse_for_update", lambda _values: shared)
 
     with pytest.raises(devices.RegistryError, match="another phone"):
         devices.remove_device_and_storage(shared[1], path=path)
 
     assert path.read_text(encoding="utf-8") == before
     assert config.phone_state_dir(_SECOND_ID).exists()
+
+
+@pytest.mark.parametrize("raw", [
+    "not json",
+    "{}",
+    json.dumps([{"mac": "not-a-mac", "profile_id": _THIRD_ID, "adapter": "hci0"}]),
+    json.dumps([
+        {"mac": "02:00:00:00:00:03", "profile_id": _THIRD_ID, "adapter": "hci0"},
+        {"mac": "02:00:00:00:00:04", "profile_id": _THIRD_ID, "adapter": "hci0"},
+    ]),
+    json.dumps([
+        {"mac": f"02:00:00:00:03:{index:02X}",
+         "profile_id": f"00000000-0000-4000-8000-{index:012d}", "adapter": "hci0"}
+        for index in range(devices.MAX_EXTRA_DEVICES + 1)
+    ]),
+])
+@pytest.mark.parametrize("write", ["add", "remove", "default"])
+def test_registry_writers_refuse_phone_data_they_could_not_read_in_full(
+    tmp_path, raw, write,
+):
+    """A rewrite would silently drop every phone the parser ignored."""
+    path = tmp_path / "local.env"
+    _saved(
+        path,
+        "BLUEFERRY_MAC=02:00:00:00:00:01",
+        f"BLUEFERRY_PROFILE_ID={_DEFAULT_ID}",
+        "BLUEFERRY_ADAPTER=hci0",
+        f"{devices.EXTRA_DEVICES_KEY}={raw}",
+    )
+    before = path.read_text(encoding="utf-8")
+    action = {
+        "add": lambda: devices.add_device("02:00:00:00:00:09", adapter="hci0", path=path),
+        "remove": lambda: devices.remove_device("02:00:00:00:00:01", path=path),
+        "default": lambda: devices.set_default_device("02:00:00:00:00:03", path=path),
+    }[write]
+
+    with pytest.raises(devices.RegistryError, match="could not be read in full"):
+        action()
+    assert path.read_text(encoding="utf-8") == before

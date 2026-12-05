@@ -67,19 +67,20 @@ def _entry(item: object) -> DeviceEntry | None:
     return DeviceEntry(mac, profile_id, adapter, False)
 
 
-def _extra_items(raw: object) -> list[object]:
+def _extra_items(raw: object) -> tuple[list[object], bool]:
+    """The saved extra phones, and whether all of them could be read."""
     text = str(raw or "").strip()
     if not text:
-        return []
+        return [], True
     try:
         parsed = json.loads(text)
     except ValueError:
         log.warning("ignoring %s: it is not valid JSON", EXTRA_DEVICES_KEY)
-        return []
+        return [], False
     if not isinstance(parsed, list):
         log.warning("ignoring %s: it is not a JSON array", EXTRA_DEVICES_KEY)
-        return []
-    return parsed[:MAX_EXTRA_DEVICES]
+        return [], False
+    return parsed[:MAX_EXTRA_DEVICES], len(parsed) <= MAX_EXTRA_DEVICES
 
 
 def parse_registry(
@@ -90,9 +91,30 @@ def parse_registry(
     The default phone comes first and every other phone follows in the order
     it was saved. An entry with an invalid MAC, adapter or profile id is
     ignored and logged, and a MAC or a profile id may appear only once (the
-    first one is kept). With no usable
-    default the first remaining phone answers as the default.
+    first one is kept). With no usable default the first remaining phone
+    answers as the default.
     """
+    return _parse(values, default_profile_id)[0]
+
+
+def _parse_for_update(values: Mapping[str, str]) -> tuple[DeviceEntry, ...]:
+    """The registry a writer may save back, or a refusal.
+
+    Saving rewrites the other phones from the parsed entries, so any phone
+    the parser had to ignore would be erased by the write.
+    """
+    entries, complete = _parse(values, None)
+    if not complete:
+        raise RegistryError(
+            f"the saved phone list ({EXTRA_DEVICES_KEY} in local.env) could not be "
+            "read in full; fix or remove it by hand, then try again"
+        )
+    return entries
+
+
+def _parse(
+    values: Mapping[str, str], default_profile_id: str | None,
+) -> tuple[tuple[DeviceEntry, ...], bool]:
     entries: list[DeviceEntry] = []
     seen: set[str] = set()
     # A profile id names a phone's directory; two phones must never share one.
@@ -114,10 +136,12 @@ def parse_registry(
             seen_ids.add(profile_id)
     elif default_mac:
         log.warning("ignoring the saved phone: its MAC or adapter is invalid")
-    for item in _extra_items(values.get(EXTRA_DEVICES_KEY, "")):
+    items, complete = _extra_items(values.get(EXTRA_DEVICES_KEY, ""))
+    for item in items:
         entry = _entry(item)
         if entry is None or entry.mac in seen or entry.profile_id in seen_ids:
             log.warning("ignoring an invalid or duplicate phone entry")
+            complete = False
             continue
         seen.add(entry.mac)
         seen_ids.add(entry.profile_id)
@@ -125,7 +149,7 @@ def parse_registry(
     if entries and not entries[0].default:
         log.warning("no valid default phone is saved; the first phone answers as the default")
         entries[0] = replace(entries[0], default=True)
-    return tuple(entries)
+    return tuple(entries), complete
 
 
 def load_registry() -> tuple[DeviceEntry, ...]:
@@ -258,7 +282,7 @@ def add_device(
     try:
         with private_file_lock(target):
             values = read_values_for_update(target)
-            entries = list(parse_registry(values))
+            entries = list(_parse_for_update(values))
             if any(entry.mac == normalized for entry in entries):
                 raise RegistryError("that phone is already registered")
             if len(entries) > MAX_EXTRA_DEVICES:
@@ -302,7 +326,7 @@ def _remove_locked(
 ) -> DeviceEntry:
     """Drop one phone from `target`; the caller holds the registry lock."""
     values = read_values_for_update(target)
-    entries = list(parse_registry(values))
+    entries = list(_parse_for_update(values))
     removed = find_entry(entries, identifier)
     if removed is None:
         raise RegistryError("no such phone")
@@ -365,7 +389,7 @@ def set_default_device(identifier: str, *, path: Path | None = None) -> DeviceEn
     try:
         with private_file_lock(target):
             values = read_values_for_update(target)
-            entries = list(parse_registry(values))
+            entries = list(_parse_for_update(values))
             chosen = find_entry(entries, identifier)
             if chosen is None:
                 raise RegistryError("no such phone")
