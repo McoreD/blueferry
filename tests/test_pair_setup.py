@@ -15,6 +15,8 @@ from blueferry.bluetooth_devices import iphone_candidates
 _BLUEZ_DEVICE_SNAPSHOT = pair_setup._bluez_device_snapshot
 _REAL_REMOVE_PHONE_AUDIO_POLICY = pair_setup._remove_legacy_phone_audio_policy
 _REAL_WAIT_AUDIO_PROFILES = pair_setup._wait_for_pairing_audio_profiles
+_REAL_RUN_PAIRING_TRANSACTION = pair_setup._run_pairing_transaction
+_REAL_HANDOFF_TO_DAEMON = pair_setup._handoff_to_daemon
 
 
 @pytest.fixture(autouse=True)
@@ -2855,6 +2857,7 @@ def test_interactive_pairing_can_use_explicit_pair_without_connecting(monkeypatc
     assert payload["pairing_options"] == {
         "compatibility_mode": False,
         "explicit_pairing": True,
+        "add": False,
     }
     assert payload["pairing_policy"]["user_forced"] is True
     assert "pair_fallback" not in {
@@ -2986,3 +2989,160 @@ def test_pairing_without_bearer_api_continues_with_map_and_pbap(monkeypatch):
     assert result.ancs == "disabled"
     assert result.ancs_enabled is False
     assert result.ancs_ready is False
+
+
+def _policy(*, ancs_enabled: bool = True):
+    from blueferry.pairing_policy import PairingMode, PairingPolicy
+
+    return PairingPolicy(
+        mode=PairingMode.FULL if ancs_enabled else PairingMode.COMPATIBILITY,
+        pairing_strategy="host-initiated",
+        ancs_capable=ancs_enabled,
+        ancs_enabled=ancs_enabled,
+        solicitation_enabled=ancs_enabled,
+        user_forced=False,
+        reason="test",
+    )
+
+
+def test_add_mode_registers_a_second_phone_and_keeps_the_saved_one(tmp_path, monkeypatch):
+    destination = tmp_path / "local.env"
+    destination.write_text(
+        "BLUEFERRY_MAC=02:00:00:00:00:01\n"
+        "BLUEFERRY_PROFILE_ID=11111111-1111-4111-8111-111111111111\n"
+        "BLUEFERRY_ADAPTER=hci0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(pair_setup, "LOCAL_ENV_PATH", destination)
+    monkeypatch.setattr(pair_setup, "_restart_user_service", lambda: None)
+    monkeypatch.setattr(pair_setup, "_record_bluez_state", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pair_setup.quirks_report, "mark", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        pair_setup,
+        "_wait_for_daemon_transports",
+        lambda **_kwargs: pair_setup.PairingTransports(map=True, pbap=True),
+    )
+    second = pair_setup.PairedDevice(
+        mac="02:00:00:00:00:02",
+        name="Second iPhone",
+        icon="phone",
+        trusted=True,
+        connected=True,
+        paired=True,
+        adapter_path="/org/bluez/hci0",
+        device_path="/org/bluez/hci0/dev_02_00_00_00_00_02",
+        uuids=frozenset(),
+        services_resolved=True,
+    )
+
+    transports = pair_setup._handoff_to_daemon(second, "hci0", _policy(), {}, add=True)
+
+    assert transports.map is True
+    values = config.read_local_env(destination)
+    assert values["BLUEFERRY_MAC"] == "02:00:00:00:00:01"
+    assert values["BLUEFERRY_PROFILE_ID"] == "11111111-1111-4111-8111-111111111111"
+    (extra,) = json.loads(values["BLUEFERRY_EXTRA_DEVICES"])
+    assert extra["mac"] == "02:00:00:00:00:02"
+    assert extra["adapter"] == "hci0"
+    assert uuid.UUID(extra["profile_id"]).version == 4
+
+
+def test_add_mode_on_an_unconfigured_install_saves_the_first_phone(tmp_path, monkeypatch):
+    destination = tmp_path / "local.env"
+    monkeypatch.setattr(pair_setup, "LOCAL_ENV_PATH", destination)
+    monkeypatch.setattr(pair_setup, "_restart_user_service", lambda: None)
+    monkeypatch.setattr(pair_setup, "_record_bluez_state", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pair_setup.quirks_report, "mark", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        pair_setup,
+        "_wait_for_daemon_transports",
+        lambda **_kwargs: pair_setup.PairingTransports(),
+    )
+    phone = _device(paired=True)
+
+    pair_setup._handoff_to_daemon(phone, "hci0", _policy(ancs_enabled=False), {}, add=True)
+
+    values = config.read_local_env(destination)
+    assert values["BLUEFERRY_MAC"] == "02:00:00:00:00:01"
+    assert values["BLUEFERRY_ANCS_ENABLED"] == "false"
+    assert "BLUEFERRY_EXTRA_DEVICES" not in values
+
+
+def test_add_mode_refuses_a_phone_that_is_already_registered(tmp_path, monkeypatch):
+    destination = tmp_path / "local.env"
+    destination.write_text(
+        "BLUEFERRY_MAC=02:00:00:00:00:01\n"
+        "BLUEFERRY_PROFILE_ID=11111111-1111-4111-8111-111111111111\n"
+        "BLUEFERRY_ADAPTER=hci0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(pair_setup, "LOCAL_ENV_PATH", destination)
+    monkeypatch.setattr(pair_setup, "_restart_user_service", lambda: None)
+    monkeypatch.setattr(pair_setup, "_record_bluez_state", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pair_setup.quirks_report, "mark", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        pair_setup,
+        "_wait_for_daemon_transports",
+        lambda **_kwargs: pair_setup.PairingTransports(),
+    )
+
+    with pytest.raises(pair_setup.PairingError, match="already registered"):
+        pair_setup._handoff_to_daemon(_device(paired=True), "hci0", _policy(), {}, add=True)
+
+
+def test_add_mode_adopts_a_bonded_phone_without_forgetting_anything(tmp_path, monkeypatch):
+    destination = tmp_path / "local.env"
+    destination.write_text(
+        "BLUEFERRY_MAC=02:00:00:00:00:01\n"
+        "BLUEFERRY_PROFILE_ID=11111111-1111-4111-8111-111111111111\n"
+        "BLUEFERRY_ADAPTER=hci0\n",
+        encoding="utf-8",
+    )
+    second = pair_setup.PairedDevice(
+        mac="02:00:00:00:00:02",
+        name="Second iPhone",
+        icon="phone",
+        trusted=True,
+        connected=True,
+        paired=True,
+        adapter_path="/org/bluez/hci0",
+        device_path="/org/bluez/hci0/dev_02_00_00_00_00_02",
+        uuids=frozenset(),
+        services_resolved=True,
+    )
+    _stub_execute_pairing_body(monkeypatch, second)
+    # The real transaction and hand-off run: a bonded phone skips pairing.
+    monkeypatch.setattr(pair_setup, "_run_pairing_transaction", _REAL_RUN_PAIRING_TRANSACTION)
+    monkeypatch.setattr(pair_setup, "_handoff_to_daemon", _REAL_HANDOFF_TO_DAEMON)
+    monkeypatch.setattr(pair_setup, "LOCAL_ENV_PATH", destination)
+    monkeypatch.setattr(pair_setup, "_restart_user_service", lambda: None)
+    monkeypatch.setattr(pair_setup, "_record_bluez_state", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        pair_setup,
+        "_wait_for_daemon_transports",
+        lambda **_kwargs: pair_setup.PairingTransports(map=True, pbap=True),
+    )
+
+    def refuse(name):
+        def call(*_args, **_kwargs):
+            raise AssertionError(f"add mode must not call {name}")
+        return call
+
+    for name in (
+        "forget_device",
+        "remove_bond",
+        "prepare_target_replacement",
+        "clear_local_target",
+        "_stop_user_service",
+        "_complete_pairing_transaction",
+    ):
+        if hasattr(pair_setup, name):
+            monkeypatch.setattr(pair_setup, name, refuse(name))
+
+    pair_setup.complete_pairing(second.mac, add=True, _allow_headless=True)
+
+    entries = pair_setup.devices.parse_registry(config.read_local_env(destination))
+    assert [(entry.mac, entry.default) for entry in entries] == [
+        ("02:00:00:00:00:01", True),
+        ("02:00:00:00:00:02", False),
+    ]

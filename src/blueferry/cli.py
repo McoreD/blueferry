@@ -9,7 +9,7 @@ from typing import Optional
 
 import typer
 
-from blueferry import bluez_setup, config
+from blueferry import bluez_setup, config, devices
 from blueferry.cli_audio import audio
 from blueferry.cli_call_history import call_history_app
 from blueferry.cli_calls import calls_app, phone_status
@@ -341,6 +341,7 @@ def pairing_complete(
     interactive_agent: bool = typer.Option(False, "--interactive-agent", hidden=True),
     adapter: str = typer.Option("", "--adapter"),
     replace_saved_mac: str = typer.Option("", "--replace-saved-mac", hidden=True),
+    add: bool = typer.Option(False, "--add", hidden=True),
     compatibility_mode: bool = typer.Option(
         False, "--compatibility-mode", hidden=True,
     ),
@@ -395,6 +396,13 @@ def pairing_complete(
             raise PairingError("Binding this phone was not approved")
         setup = SetupClient()
         selected = adapter.strip() or None
+        if add:
+            if replace_saved_mac:
+                raise PairingError(
+                    "--add cannot be combined with --replace-saved-mac"
+                )
+            if any(entry.mac == mac.strip().upper() for entry in devices.load_registry()):
+                raise PairingError("that phone is already registered")
         if replace_saved_mac:
             compatibility = setup.compatibility(selected)
             if not compatibility.pairing_ready:
@@ -409,6 +417,7 @@ def pairing_complete(
             compatibility_mode=compatibility_mode,
             explicit_pairing=explicit_pairing,
             transports_changed=transports_changed,
+            add=add,
         )
         emit(result.to_dict())
     except PairingError as error:

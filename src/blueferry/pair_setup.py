@@ -17,7 +17,7 @@ import dbus.exceptions
 from gi.repository import GLib
 
 from blueferry import bluetooth_capabilities as capabilities
-from blueferry import config, pairing_diagnostics, quirks_report
+from blueferry import config, devices, pairing_diagnostics, quirks_report
 from blueferry.audio_activity import audio_activity
 from blueferry.bearer_supervisor import preferred_bearer_unavailable
 from blueferry.bluetooth_devices import PairedDevice
@@ -914,15 +914,21 @@ def complete_pairing(
     compatibility_mode: bool = False,
     explicit_pairing: bool = False,
     transports_changed: TransportCallback | None = None,
+    add: bool = False,
     _allow_headless: bool = False,
 ) -> PairingOutcome:
-    """Pair if needed and finish every Linux-side BlueFerry setup step."""
+    """Pair if needed and finish every Linux-side BlueFerry setup step.
+
+    With `add` the phone joins the registry as a secondary instead of
+    replacing the saved one, and nothing already paired is forgotten.
+    """
     if confirmation is None and not _allow_headless:
         raise PairingError("Pairing requires an interactive confirmation callback")
     attempt = quirks_report.start_attempt(interactive=confirmation is not None)
     attempt["pairing_options"] = {
         "compatibility_mode": bool(compatibility_mode),
         "explicit_pairing": bool(explicit_pairing),
+        "add": bool(add),
     }
     try:
         outcome = _execute_pairing(
@@ -934,6 +940,7 @@ def complete_pairing(
             explicit_pairing=explicit_pairing,
             transports_changed=transports_changed,
             attempt=attempt,
+            add=add,
         )
     except PairingError as error:
         path = _record_pairing_report(attempt, error=error)
@@ -1558,9 +1565,20 @@ def _handoff_to_daemon(
     policy: PairingPolicy,
     attempt: PairingAttempt,
     *,
+    add: bool = False,
     transports_changed: TransportCallback | None = None,
 ) -> PairingTransports:
-    if policy.ancs_enabled:
+    saved = config.read_local_env(LOCAL_ENV_PATH)
+    if add and config.is_configured_mac(saved.get("BLUEFERRY_MAC", "")):
+        # A second phone: keep the saved default and append this one. An
+        # already bonded phone is adopted here without re-pairing, because
+        # _run_pairing_transaction() returns early for a paired device.
+        try:
+            devices.add_device(device.mac, adapter=adapter, path=LOCAL_ENV_PATH)
+        except devices.RegistryError as error:
+            raise PairingError(str(error)) from error
+        log.debug("added %s to the device registry; restarting user service", device.mac)
+    elif policy.ancs_enabled:
         write_local_env(device.mac, adapter)
     else:
         write_local_env(device.mac, adapter, False)
@@ -1624,6 +1642,7 @@ def _execute_pairing(
     explicit_pairing: bool = False,
     transports_changed: TransportCallback | None = None,
     attempt: PairingAttempt,
+    add: bool = False,
 ) -> PairingOutcome:
     preparation = _prepare_pairing(
         mac,
@@ -1666,6 +1685,7 @@ def _execute_pairing(
             selected_adapter,
             policy,
             attempt,
+            add=add,
             transports_changed=transports_changed,
         )
     finally:

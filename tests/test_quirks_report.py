@@ -632,6 +632,7 @@ def test_complete_pairing_writes_a_scrubbed_success_report(
     assert parsed["pairing_options"] == {
         "compatibility_mode": False,
         "explicit_pairing": False,
+        "add": False,
     }
     assert "adapter" not in parsed
     assert "compatibility" not in parsed
@@ -772,6 +773,7 @@ def test_failed_pairing_still_writes_a_report(report_dir, monkeypatch) -> None:
     assert parsed["pairing_options"] == {
         "compatibility_mode": False,
         "explicit_pairing": False,
+        "add": False,
     }
     events = [item["event"] for item in parsed["timeline"]]
     assert events[0] == "start"

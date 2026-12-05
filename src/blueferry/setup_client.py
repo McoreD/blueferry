@@ -372,6 +372,7 @@ class SetupClient:
         compatibility_mode: bool = False,
         explicit_pairing: bool = False,
         transports_changed: pair_setup.TransportCallback | None = None,
+        add: bool = False,
     ) -> PairingOutcome:
         return pair_setup.complete_pairing(
             mac,
@@ -381,6 +382,7 @@ class SetupClient:
             compatibility_mode=compatibility_mode,
             explicit_pairing=explicit_pairing,
             transports_changed=transports_changed,
+            add=add,
         )
 
     def complete_isolated(
@@ -393,6 +395,7 @@ class SetupClient:
         replace_saved_mac: str = "",
         compatibility_mode: bool = False,
         explicit_pairing: bool = False,
+        add: bool = False,
     ) -> PairingOutcome:
         """Run interactive pairing in a D-Bus/GLib-isolated child process."""
         command = [
@@ -411,6 +414,8 @@ class SetupClient:
             command.append("--compatibility-mode")
         if explicit_pairing:
             command.append("--explicit-pairing")
+        if add:
+            command.append("--add")
         process = subprocess.Popen(  # nosec B603
             command,
             stdin=subprocess.PIPE,

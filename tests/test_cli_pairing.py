@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
-from blueferry import cli, pairing_cli, quirks_report, setup_client
+from blueferry import cli, devices, pairing_cli, quirks_report, setup_client
 from blueferry.pairing_types import PairingTransports
 
 
@@ -105,8 +105,10 @@ def test_interactive_pairing_emits_code_and_waits_for_acceptance(monkeypatch):
             compatibility_mode=False,
             explicit_pairing=False,
             transports_changed=None,
+            add=False,
         ):
             assert compatibility_mode is False
+            assert add is False
             assert explicit_pairing is False
             observed.append((mac, adapter, confirmation(12345)))
             transports_changed(PairingTransports(map=True, pbap=True, ancs=False))
@@ -403,3 +405,65 @@ def test_pairing_issue_without_a_report_exits_nonzero(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli.app, ["pairing-issue", "--no-open"])
     assert result.exit_code == 1
     assert "No pairing report" in result.stdout
+
+
+def test_add_mode_never_prepares_a_replacement(monkeypatch):
+    observed = []
+
+    class Setup:
+        def complete(
+            self, mac, *, confirmation, display, adapter=None,
+            compatibility_mode=False, explicit_pairing=False,
+            transports_changed=None, add=False,
+        ):
+            observed.append((mac, adapter, add))
+            return SimpleNamespace(to_dict=lambda: {"ok": True, "device": {"mac": mac}})
+
+    monkeypatch.setattr(setup_client, "SetupClient", Setup)
+    monkeypatch.setattr(devices, "load_registry", lambda: ())
+
+    result = CliRunner().invoke(
+        cli.app,
+        ["pairing-complete", "02:00:00:00:00:02", "--interactive-agent", "--add"],
+        input="yes\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert observed == [("02:00:00:00:00:02", None, True)]
+
+
+def test_add_mode_refuses_a_registered_phone_and_a_replacement(monkeypatch):
+    calls = []
+
+    class Setup:
+        def prepare_replacement(self, *_args, **_kwargs):
+            calls.append("replace")
+
+        def complete(self, *_args, **_kwargs):
+            calls.append("pair")
+
+    monkeypatch.setattr(setup_client, "SetupClient", Setup)
+    monkeypatch.setattr(
+        devices, "load_registry",
+        lambda: (devices.DeviceEntry("02:00:00:00:00:02", "11111111-1111-4111-8111-111111111111", "hci0", True),),
+    )
+
+    registered = CliRunner().invoke(
+        cli.app,
+        ["pairing-complete", "02:00:00:00:00:02", "--interactive-agent", "--add"],
+        input="yes\n",
+    )
+    both = CliRunner().invoke(
+        cli.app,
+        [
+            "pairing-complete", "02:00:00:00:00:02", "--interactive-agent",
+            "--add", "--replace-saved-mac", "02:00:00:00:00:01",
+        ],
+        input="yes\n",
+    )
+
+    assert registered.exit_code == 2
+    assert json.loads(registered.stdout.splitlines()[-1])["error"] == "that phone is already registered"
+    assert both.exit_code == 2
+    assert "--add cannot be combined" in both.stdout
+    assert calls == []
