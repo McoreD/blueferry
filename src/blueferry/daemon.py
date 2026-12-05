@@ -2188,6 +2188,12 @@ class Daemon:
 
     def _check_target_config(self) -> bool:
         mac, adapter = config.current_target()
+        if not config.is_configured_mac(mac) and not config.is_configured_mac(
+            config.IPHONE_MAC
+        ):
+            # Nothing is saved and nothing was configured at startup: stay up
+            # and idle so a client can pair the first phone.
+            return True
         if mac == config.IPHONE_MAC and adapter == config.ADAPTER:
             bonded = bond_status(mac, adapter, cached=True)
             # Unavailable adapters and transient inspection failures say

@@ -150,9 +150,24 @@ def is_valid_adapter(value: str) -> bool:
     return bool(_ADAPTER_RE.fullmatch(str(value).strip()))
 
 
+PLACEHOLDER_MAC = "AA:BB:CC:DD:EE:FF"
+"""What :func:`_configured_mac` returns while no phone is configured."""
+
+
+def is_configured_mac(value: str) -> bool:
+    """Whether `value` names a real phone.
+
+    The placeholder and an empty value both mean "no phone configured", so a
+    daemon that started unconfigured and a freshly read `local.env` compare
+    equal instead of looking like a cleared target.
+    """
+    normalized = str(value).strip().upper()
+    return is_valid_mac(normalized) and normalized != PLACEHOLDER_MAC
+
+
 def _configured_mac() -> str:
     value = os.environ.get("BLUEFERRY_MAC", "").strip().upper()
-    return value if is_valid_mac(value) else "AA:BB:CC:DD:EE:FF"
+    return value if is_valid_mac(value) else PLACEHOLDER_MAC
 
 
 def _configured_adapter() -> str:

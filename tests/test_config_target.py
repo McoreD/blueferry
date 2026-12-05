@@ -161,3 +161,13 @@ def test_profile_migration_defers_while_locked_and_retries(isolated_state):
     # Reading an existing ID does not need to acquire the migration lock.
     with private_file_lock(target):
         assert config.current_profile_id("02:00:00:00:00:01") == profile_id
+
+@pytest.mark.parametrize("value, expected", [
+    ("02:00:00:00:00:01", True),
+    ("02:00:00:00:00:01".lower(), True),
+    ("AA:BB:CC:DD:EE:FF", False),
+    ("", False),
+    ("not-a-mac", False),
+])
+def test_is_configured_mac_treats_the_placeholder_as_unconfigured(value, expected):
+    assert config.is_configured_mac(value) is expected

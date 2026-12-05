@@ -491,6 +491,9 @@ def test_bonded_start_removes_old_audio_policy_before_adapter_class(make_daemon,
 
 
 def test_bond_removed_after_partial_initialization_still_stops_daemon(make_daemon, monkeypatch):
+    # A bond can only be removed for a phone the daemon actually targets.
+    # Pin the target instead of inheriting whatever local.env holds.
+    monkeypatch.setattr(daemon_mod.config, "IPHONE_MAC", "02:00:00:00:00:01")
     instance = make_daemon()
     instance.recovery = _idle_recovery()
     forgotten = []
@@ -989,3 +992,16 @@ def test_iphone_removals_close_popups_only_when_opted_in(make_daemon):
     instance.notification_policy.set_mirror_removals(False)
     instance._ancs_session_reset()
     assert calls == [("close", 6), ("forget",)]
+
+def test_unconfigured_install_keeps_the_daemon_running(make_daemon, monkeypatch):
+    instance = make_daemon()
+    stopped = []
+    monkeypatch.setattr(daemon_mod.config, "current_target", lambda: ("", "hci0"))
+    monkeypatch.setattr(daemon_mod.config, "IPHONE_MAC", "AA:BB:CC:DD:EE:FF")
+    monkeypatch.setattr(daemon_mod.config, "ADAPTER", "hci0")
+    monkeypatch.setattr(daemon_mod, "bond_status", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(daemon_mod.main_loop, "quit", lambda: stopped.append(True))
+
+    assert instance._check_target_config() is True
+    assert instance._restart_after_upgrade is False
+    assert stopped == []
