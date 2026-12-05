@@ -26,6 +26,7 @@ site_dir: website/public/docs
 
 exclude_docs: |
   requirements*.txt
+  superpowers/
 
 theme:
   name: material
