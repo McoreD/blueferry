@@ -52,7 +52,7 @@ def test_failed_pbap_open_keeps_map_and_retries_only_pbap(monkeypatch) -> None:
     attempts = []
     pbap_attempts = 0
 
-    def create(target):
+    def create(target, mac):
         nonlocal pbap_attempts
         attempts.append(target)
         if target == "MAP":
@@ -82,7 +82,7 @@ def test_failed_map_open_still_opens_and_keeps_pbap(monkeypatch) -> None:
     manager = SessionManager()
     attempts = []
 
-    def create(target):
+    def create(target, mac):
         attempts.append(target)
         if target == "MAP":
             raise sessions_mod.SessionError("MAP transport disconnected")
@@ -112,7 +112,7 @@ def test_session_removed_before_publication_fails_the_open(monkeypatch, removal)
     manager = SessionManager(on_lost=reasons.append)
     created = []
 
-    def create(target):
+    def create(target, mac):
         created.append(target)
         session = ObexSession(target, f"/session/{target.lower()}{created.count(target)}")
         if session.path == "/session/pbap1":
@@ -126,7 +126,9 @@ def test_session_removed_before_publication_fails_the_open(monkeypatch, removal)
 
     monkeypatch.setattr(manager, "start_monitoring", lambda: None)
     monkeypatch.setattr(sessions_mod, "_create_session", create)
-    monkeypatch.setattr(sessions_mod, "close_obex_profile_bus", released.append)
+    monkeypatch.setattr(
+        sessions_mod, "close_obex_profile_bus", lambda mac, target: released.append(target),
+    )
 
     with pytest.raises(sessions_mod.SessionError, match="PBAP session disappeared"):
         manager.open_all()
@@ -151,7 +153,7 @@ def test_close_clears_state_even_when_obexd_is_unreachable(monkeypatch) -> None:
     monkeypatch.setattr(
         sessions_mod,
         "close_obex_profile_bus",
-        lambda _target: (_ for _ in ()).throw(RuntimeError("obexd gone")),
+        lambda _mac, _target: (_ for _ in ()).throw(RuntimeError("obexd gone")),
     )
 
     with pytest.raises(RuntimeError, match="obexd gone"):
@@ -169,7 +171,7 @@ def test_close_can_discard_lost_sessions_without_calling_obexd(monkeypatch) -> N
     monkeypatch.setattr(
         sessions_mod,
         "close_obex_profile_bus",
-        lambda _target: (_ for _ in ()).throw(AssertionError("must not call obexd")),
+        lambda _mac, _target: (_ for _ in ()).throw(AssertionError("must not call obexd")),
     )
 
     manager.close_all(remove_remote=False)
@@ -247,11 +249,22 @@ def test_failed_attempt_closes_its_owner_including_unknown_late_sessions(owned_s
     owners, active, calls, failures = owned_sessions
     failures.append(dbus.exceptions.DBusException(message, name=name))
     if message == 'Forbidden':
-        result = sessions_mod._create_session('MAP')
+        result = sessions_mod._create_session('MAP', '02:00:00:00:00:01')
         assert result.path in active
         assert calls == [(0, 'MAP'), (1, 'MAP')]
     else:
         with pytest.raises(sessions_mod.SessionError, match='Timed out'):
-            sessions_mod._create_session('MAP')
+            sessions_mod._create_session('MAP', '02:00:00:00:00:01')
         assert not active
     assert owners[0].closed
+
+
+def test_sessions_are_opened_against_the_managers_phone(owned_sessions):
+    _owners, active, _calls, _ = owned_sessions
+    manager = SessionManager('02:00:00:00:00:02')
+    manager.start_monitoring = lambda: None
+
+    manager.open_all()
+
+    assert manager.device_mac == '02:00:00:00:00:02'
+    assert {entry[2] for entry in active.values()} == {'02:00:00:00:00:02'}

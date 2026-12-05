@@ -608,7 +608,7 @@ def test_map_only_listener_is_replaced_after_obexd_restarts(make_daemon, monkeyp
         def stop(self):
             self.running = False
 
-    def create_session(target):
+    def create_session(target, mac):
         if target == "PBAP":
             raise sessions_mod.SessionError("PBAP unavailable")
         return sessions_mod.ObexSession("MAP", "/session0")

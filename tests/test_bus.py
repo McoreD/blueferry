@@ -110,9 +110,9 @@ def test_obex_worker_connections_are_never_attached_to_glib(monkeypatch):
     def run():
         try:
             bus.initialize_obex_worker_bus()
-            bus.new_obex_profile_bus('MAP')
-            bus.new_obex_profile_bus('PBAP')
-            bus.new_obex_profile_bus('MAP')
+            bus.new_obex_profile_bus('02:00:00:00:00:01', 'MAP')
+            bus.new_obex_profile_bus('02:00:00:00:00:01', 'PBAP')
+            bus.new_obex_profile_bus('02:00:00:00:00:01', 'MAP')
             bus.close_obex_worker_bus()
         except Exception as error:
             errors.append(error)
@@ -138,18 +138,46 @@ def test_profile_owner_replacement_keeps_sibling_and_routes_child_objects(monkey
         connections.append(connection)
         return connection
     monkeypatch.setattr(bus.dbus, 'SessionBus', connect)
-    map_owner = bus.new_obex_profile_bus('MAP')
-    bus.bind_obex_profile_session('MAP', '/session1')
-    pbap_owner = bus.new_obex_profile_bus('PBAP')
-    bus.bind_obex_profile_session('PBAP', '/session2')
+    map_owner = bus.new_obex_profile_bus('02:00:00:00:00:01', 'MAP')
+    bus.bind_obex_profile_session('02:00:00:00:00:01', 'MAP', '/session1')
+    pbap_owner = bus.new_obex_profile_bus('02:00:00:00:00:01', 'PBAP')
+    bus.bind_obex_profile_session('02:00:00:00:00:01', 'PBAP', '/session2')
     assert bus.get_obex_bus('/session1/message1') is map_owner
     assert bus.get_obex_bus('/session2/transfer1') is pbap_owner
 
-    new_owner = bus.new_obex_profile_bus('MAP')
-    bus.bind_obex_profile_session('MAP', '/session3')
+    new_owner = bus.new_obex_profile_bus('02:00:00:00:00:01', 'MAP')
+    bus.bind_obex_profile_session('02:00:00:00:00:01', 'MAP', '/session3')
     assert map_owner.closed
     assert not pbap_owner.closed
     assert bus.get_obex_bus('/session3') is new_owner
     assert bus.get_obex_bus('/session2') is pbap_owner
+    bus.close_obex_worker_bus()
+    assert all(connection.closed for connection in connections)
+
+
+def test_two_phones_own_separate_profile_connections(monkeypatch):
+    connections = []
+
+    def connect(*, private, mainloop):
+        connection = SimpleNamespace(closed=False)
+        connection.set_exit_on_disconnect = lambda value: None
+        connection.close = lambda: setattr(connection, 'closed', True)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(bus.dbus, 'SessionBus', connect)
+    first = bus.new_obex_profile_bus('02:00:00:00:00:01', 'MAP')
+    second = bus.new_obex_profile_bus('02:00:00:00:00:02', 'MAP')
+    bus.bind_obex_profile_session('02:00:00:00:00:01', 'MAP', '/session1')
+    bus.bind_obex_profile_session('02:00:00:00:00:02', 'MAP', '/session2')
+
+    assert bus.get_obex_bus('/session1') is first
+    assert bus.get_obex_bus('/session2') is second
+
+    bus.close_obex_profile_bus('02:00:00:00:00:01', 'MAP')
+
+    assert first.closed
+    assert not second.closed
+    assert bus.get_obex_bus('/session2') is second
     bus.close_obex_worker_bus()
     assert all(connection.closed for connection in connections)

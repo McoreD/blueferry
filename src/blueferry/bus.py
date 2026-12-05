@@ -66,10 +66,15 @@ def initialize_obex_worker_bus() -> None:
     _thread_state.obex_bus.set_exit_on_disconnect(False)
 
 
+def _profile_key(mac: str, target: str) -> tuple[str, str]:
+    """One owner per phone and profile, so two phones never share a session."""
+    return (str(mac).strip().upper(), str(target))
+
+
 def close_obex_worker_bus() -> None:
     """Close the current worker thread's private connection, if any."""
-    for target in tuple(getattr(_thread_state, "obex_profiles", {})):
-        close_obex_profile_bus(target)
+    for key in tuple(getattr(_thread_state, "obex_profiles", {})):
+        close_obex_profile_bus(*key)
     bus = getattr(_thread_state, "obex_bus", None)
     if bus is None:
         return
@@ -79,22 +84,22 @@ def close_obex_worker_bus() -> None:
         del _thread_state.obex_bus
 
 
-def close_obex_profile_bus(target: str) -> None:
-    """Release only sessions owned by our connection for this profile.
+def close_obex_profile_bus(mac: str, target: str) -> None:
+    """Release only sessions owned by our connection for this phone's profile.
 
     BlueZ tears down sessions when their unique D-Bus owner disappears. This
     avoids its unsafe RemoveSession path and never touches another client's
-    sessions or our healthy sibling profile.
+    sessions, another phone's profile or our healthy sibling profile.
     """
     profiles = getattr(_thread_state, "obex_profiles", {})
-    entry = profiles.pop(target, None)
+    entry = profiles.pop(_profile_key(mac, target), None)
     if entry is not None:
         entry[0].close()
 
 
-def new_obex_profile_bus(target: str):
+def new_obex_profile_bus(mac: str, target: str):
     """Start one profile attempt with a fresh, independently owned session."""
-    close_obex_profile_bus(target)
+    close_obex_profile_bus(mac, target)
     profiles = getattr(_thread_state, "obex_profiles", None)
     if profiles is None:
         profiles = _thread_state.obex_profiles = {}
@@ -103,15 +108,16 @@ def new_obex_profile_bus(target: str):
     # be dispatched by the main thread, or teardown can race libdbus dispatch.
     # Signal watches use the main thread's session bus instead.
     connection.set_exit_on_disconnect(False)
-    profiles[target] = (connection, None)
+    profiles[_profile_key(mac, target)] = (connection, None)
     return connection
 
 
-def bind_obex_profile_session(target: str, path: str) -> None:
+def bind_obex_profile_session(mac: str, target: str, path: str) -> None:
     """Route subsequent session/message/transfer calls through their owner."""
     profiles = _thread_state.obex_profiles
-    connection, _previous = profiles[target]
-    profiles[target] = (connection, path)
+    key = _profile_key(mac, target)
+    connection, _previous = profiles[key]
+    profiles[key] = (connection, path)
 
 
 def get_obex_bus(path: str | None = None):

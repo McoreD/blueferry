@@ -51,41 +51,44 @@ class ObexSession:
         return obex(self.path, "org.freedesktop.DBus.Properties")
 
 
-def _create_session(target: str, *, retry_on_forbidden: bool = True) -> ObexSession:
-    log.info("creating OBEX session (Target=%s)", target)
-    log.debug("OBEX destination: %s", config.IPHONE_MAC)
-    # A per-profile owner lets us discard stale or timed-out attempts without
-    # RemoveSession (which crashes some BlueZ 5.87 paths) or dropping PBAP
-    # just because MAP needs another attempt. Session1.Target is a UUID, not
-    # the MAP/PBAP alias accepted by CreateSession; do not infer ownership
-    # from a global ObjectManager inventory.
-    bus = new_obex_profile_bus(target)
+def _create_session(
+    target: str, mac: str, *, retry_on_forbidden: bool = True,
+) -> ObexSession:
+    log.info("creating OBEX session (Target=%s) for %s", target, mac)
+    log.debug("OBEX destination: %s", mac)
+    # A per-phone, per-profile owner lets us discard stale or timed-out
+    # attempts without RemoveSession (which crashes some BlueZ 5.87 paths) or
+    # dropping PBAP just because MAP needs another attempt. Session1.Target is
+    # a UUID, not the MAP/PBAP alias accepted by CreateSession; do not infer
+    # ownership from a global ObjectManager inventory.
+    bus = new_obex_profile_bus(mac, target)
     try:
         client = dbus.Interface(
             bus.get_object("org.bluez.obex", "/org/bluez/obex"),
             "org.bluez.obex.Client1",
         )
-        path = str(client.CreateSession(
-            config.IPHONE_MAC, {"Target": target}, timeout=30.0
-        ))
-        bind_obex_profile_session(target, path)
+        path = str(client.CreateSession(mac, {"Target": target}, timeout=30.0))
+        bind_obex_profile_session(mac, target, path)
         return ObexSession(target=target, path=path)
     except dbus.exceptions.DBusException as e:
-        close_obex_profile_bus(target)
+        close_obex_profile_bus(mac, target)
         msg = e.get_dbus_message() or ""
         if retry_on_forbidden and ("Forbidden" in msg or "0x43" in msg):
             log.warning("OBEX %s got Forbidden — retrying once with a fresh owner", target)
-            return _create_session(target, retry_on_forbidden=False)
+            return _create_session(target, mac, retry_on_forbidden=False)
         raise SessionError(f"CreateSession({target}) failed: {e.get_dbus_name()}: {msg}")
     except Exception:
-        close_obex_profile_bus(target)
+        close_obex_profile_bus(mac, target)
         raise
 
 
 class SessionManager:
     """Opens and tracks one MAP and one PBAP session for the daemon lifetime."""
 
-    def __init__(self, on_lost: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self, device_mac: str = "", on_lost: Callable[[str], None] | None = None,
+    ) -> None:
+        self.device_mac = (device_mac or config.IPHONE_MAC).strip().upper()
         self.map: ObexSession | None = None
         self.pbap: ObexSession | None = None
         self._on_lost = on_lost
@@ -197,12 +200,12 @@ class SessionManager:
                 if getattr(self, attribute) is not None:
                     continue
                 try:
-                    session = _create_session(target)
+                    session = _create_session(target, self.device_mac)
                 except Exception as error:
                     failures.append(error)
                     continue
                 if not self._publish(attribute, session):
-                    close_obex_profile_bus(target)
+                    close_obex_profile_bus(self.device_mac, target)
                     failures.append(SessionError(
                         f"{target} session disappeared while opening"
                     ))
@@ -228,7 +231,7 @@ class SessionManager:
         MAP connection.
         """
         self.start_monitoring()
-        self.pbap = _create_session("PBAP")
+        self.pbap = _create_session("PBAP", self.device_mac)
         log.info("PBAP session: %s", self.pbap.path)
 
     def close_all(self, *, remove_remote: bool = True) -> None:
@@ -249,7 +252,7 @@ class SessionManager:
                 return
             for target in ("MAP", "PBAP"):
                 try:
-                    close_obex_profile_bus(target)
+                    close_obex_profile_bus(self.device_mac, target)
                 except dbus.exceptions.DBusException as e:
                     log.debug("closing %s owner: %s", target, e.get_dbus_name())
         finally:
