@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import stat
 import uuid
 from pathlib import Path
@@ -555,33 +556,114 @@ STATE_DIR_MODE = 0o700
 STATE_FILE_MODE = 0o600
 
 
+PHONES_DIR_NAME = "phones"
+
+
+def phone_state_dir(profile_id: str) -> Path:
+    """One phone's private state directory; an empty id keeps the legacy layout."""
+    if not profile_id:
+        return STATE_DIR
+    if not is_valid_profile_id(profile_id):
+        raise ValueError(f"invalid phone profile id: {profile_id!r}")
+    return STATE_DIR / PHONES_DIR_NAME / profile_id
+
+
+def phone_events_db(profile_id: str) -> Path:
+    return EVENTS_DB if not profile_id else phone_state_dir(profile_id) / "events.sqlite"
+
+
+def phone_contacts_db(profile_id: str) -> Path:
+    return CONTACTS_DB if not profile_id else phone_state_dir(profile_id) / "contacts.sqlite"
+
+
+def phone_calls_db(profile_id: str) -> Path:
+    return CALLS_DB if not profile_id else phone_state_dir(profile_id) / "calls.sqlite"
+
+
+def phone_settings_json(profile_id: str) -> Path:
+    """The settings document holding one phone's thread-keyed preferences."""
+    if not profile_id:
+        return SETTINGS_JSON
+    if not is_valid_profile_id(profile_id):
+        raise ValueError(f"invalid phone profile id: {profile_id!r}")
+    return CONFIG_DIR / f"settings.{profile_id}.json"
+
+
+def _secure_state_directory(directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
+    if directory.is_symlink():
+        raise PermissionError(f"private state directory is a symlink: {directory}")
+    state = directory.stat()
+    if not stat.S_ISDIR(state.st_mode) or state.st_uid != os.getuid():
+        raise PermissionError(f"private state directory has the wrong owner/type: {directory}")
+    if state.st_mode & 0o777 != STATE_DIR_MODE:
+        directory.chmod(STATE_DIR_MODE)
+    if directory.stat().st_mode & 0o777 != STATE_DIR_MODE:
+        raise PermissionError(f"could not secure private state directory: {directory}")
+
+
+def _secure_state_file(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink():
+        raise PermissionError(f"private state file is a symlink: {path}")
+    current = path.stat()
+    if not stat.S_ISREG(current.st_mode) or current.st_uid != os.getuid():
+        raise PermissionError(f"private state file has the wrong owner/type: {path}")
+    if current.st_mode & 0o777 != STATE_FILE_MODE:
+        path.chmod(STATE_FILE_MODE)
+    if path.stat().st_mode & 0o777 != STATE_FILE_MODE:
+        raise PermissionError(f"could not secure private state file: {path}")
+
+
 def ensure_dirs() -> None:
     """Create the state dir owner-only, and repair the mode if it predates
     this (earlier versions created it 0755, leaking messages + contacts to
     every local account). Also tightens files already sitting in it."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
-    if STATE_DIR.is_symlink():
-        raise PermissionError(f"private state directory is a symlink: {STATE_DIR}")
-    state = STATE_DIR.stat()
-    if not stat.S_ISDIR(state.st_mode) or state.st_uid != os.getuid():
-        raise PermissionError(f"private state directory has the wrong owner/type: {STATE_DIR}")
-    if state.st_mode & 0o777 != STATE_DIR_MODE:
-        STATE_DIR.chmod(STATE_DIR_MODE)
-    if STATE_DIR.stat().st_mode & 0o777 != STATE_DIR_MODE:
-        raise PermissionError(f"could not secure private state directory: {STATE_DIR}")
-
+    _secure_state_directory(STATE_DIR)
     for path in (EVENTS_DB, CONTACTS_DB, CALLS_DB):
-        if not path.exists() and not path.is_symlink():
-            continue
-        if path.is_symlink():
-            raise PermissionError(f"private state file is a symlink: {path}")
-        current = path.stat()
-        if not stat.S_ISREG(current.st_mode) or current.st_uid != os.getuid():
-            raise PermissionError(f"private state file has the wrong owner/type: {path}")
-        if current.st_mode & 0o777 != STATE_FILE_MODE:
-            path.chmod(STATE_FILE_MODE)
-        if path.stat().st_mode & 0o777 != STATE_FILE_MODE:
-            raise PermissionError(f"could not secure private state file: {path}")
+        _secure_state_file(path)
+
+
+def ensure_phone_dirs(profile_id: str) -> Path:
+    """Create one phone's private state directory and tighten its files."""
+    if not profile_id:
+        ensure_dirs()
+        return STATE_DIR
+    directory = phone_state_dir(profile_id)
+    _secure_state_directory(STATE_DIR / PHONES_DIR_NAME)
+    _secure_state_directory(directory)
+    for path in (
+        phone_events_db(profile_id),
+        phone_contacts_db(profile_id),
+        phone_calls_db(profile_id),
+    ):
+        _secure_state_file(path)
+    return directory
+
+
+def delete_phone_storage(profile_id: str) -> tuple[Path, ...]:
+    """Erase one phone's state directory and settings document.
+
+    Returns the paths that existed and were removed. The legacy layout has no
+    profile id and is never deleted here; it belongs to the default phone.
+    """
+    if not profile_id:
+        return ()
+    removed: list[Path] = []
+    directory = phone_state_dir(profile_id)
+    if directory.is_symlink():
+        raise PermissionError(f"private state directory is a symlink: {directory}")
+    if directory.is_dir():
+        shutil.rmtree(directory)
+        removed.append(directory)
+    document = phone_settings_json(profile_id)
+    if document.is_symlink():
+        raise PermissionError(f"private settings document is a symlink: {document}")
+    if document.exists():
+        document.unlink()
+        removed.append(document)
+    return tuple(removed)
 
 
 def open_state_file(path: Path, mode: str = "a"):

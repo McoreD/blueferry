@@ -8,15 +8,13 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Mapping
+import uuid
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path  # noqa: F401
+from pathlib import Path
 
 from blueferry import config
-from blueferry.private_files import (  # noqa: F401
-    atomic_write_private_text,
-    private_file_lock,
-)
+from blueferry.private_files import atomic_write_private_text, private_file_lock
 
 log = logging.getLogger(__name__)
 
@@ -170,3 +168,115 @@ def split_key(key: str) -> tuple[str, str]:
 def is_qualified_key(key: str) -> bool:
     """Whether `key` names another phone than the default one."""
     return split_key(key)[0] != ""
+
+
+def _write_values(values: Mapping[str, str], target: Path) -> None:
+    ordered = [
+        "BLUEFERRY_MAC",
+        config.PROFILE_ID_KEY,
+        "BLUEFERRY_ADAPTER",
+        "BLUEFERRY_ANCS_ENABLED",
+    ]
+    ordered.extend(sorted(config.LOCAL_ENV_KEYS - set(ordered)))
+    content = "".join(f"{key}={values[key]}\n" for key in ordered if key in values)
+    atomic_write_private_text(
+        target, content, maximum_bytes=config.MAX_CONFIG_FILE_BYTES,
+    )
+
+
+def _save(
+    target: Path, values: dict[str, str], entries: Sequence[DeviceEntry],
+) -> tuple[DeviceEntry, ...]:
+    """Write `entries` back: the first phone as the default, the rest as JSON."""
+    ordered = [replace(entry, default=index == 0) for index, entry in enumerate(entries)]
+    if ordered:
+        default = ordered[0]
+        values["BLUEFERRY_MAC"] = default.mac
+        values["BLUEFERRY_ADAPTER"] = default.adapter
+        if default.profile_id:
+            values[config.PROFILE_ID_KEY] = default.profile_id
+        else:
+            values.pop(config.PROFILE_ID_KEY, None)
+    else:
+        for key in (
+            "BLUEFERRY_MAC",
+            config.PROFILE_ID_KEY,
+            "BLUEFERRY_ADAPTER",
+            "BLUEFERRY_ANCS_ENABLED",
+        ):
+            values.pop(key, None)
+    extras = [
+        {"mac": entry.mac, "profile_id": entry.profile_id, "adapter": entry.adapter}
+        for entry in ordered[1:]
+    ]
+    if extras:
+        values[EXTRA_DEVICES_KEY] = json.dumps(extras, separators=(",", ":"))
+    else:
+        values.pop(EXTRA_DEVICES_KEY, None)
+    _write_values(values, target)
+    return tuple(ordered)
+
+
+def add_device(
+    mac: str, *, adapter: str, profile_id: str | None = None, path: Path | None = None,
+) -> DeviceEntry:
+    """Register one more phone; the first phone in an empty registry is the default."""
+    normalized = str(mac).strip().upper()
+    if not config.is_configured_mac(normalized):
+        raise RegistryError("invalid Bluetooth device address")
+    if not config.is_valid_adapter(adapter):
+        raise RegistryError("invalid Bluetooth adapter name")
+    if profile_id is not None and not config.is_valid_profile_id(profile_id):
+        raise RegistryError("invalid phone profile id")
+    target = path or config.LOCAL_ENV_PATH
+    try:
+        with private_file_lock(target):
+            values = config.read_local_env(target)
+            entries = list(parse_registry(values))
+            if any(entry.mac == normalized for entry in entries):
+                raise RegistryError("that phone is already registered")
+            entries.append(DeviceEntry(normalized, profile_id or str(uuid.uuid4()), adapter, False))
+            saved = _save(target, values, entries)
+    except RegistryError:
+        raise
+    except (OSError, ValueError) as error:
+        raise RegistryError(f"could not save the device registry: {error}") from error
+    return saved[-1]
+
+
+def remove_device(identifier: str, *, path: Path | None = None) -> DeviceEntry:
+    """Drop one phone and return it; a removed default promotes the next phone."""
+    target = path or config.LOCAL_ENV_PATH
+    try:
+        with private_file_lock(target):
+            values = config.read_local_env(target)
+            entries = list(parse_registry(values))
+            removed = find_entry(entries, identifier)
+            if removed is None:
+                raise RegistryError("no such phone")
+            _save(target, values, [entry for entry in entries if entry is not removed])
+    except RegistryError:
+        raise
+    except (OSError, ValueError) as error:
+        raise RegistryError(f"could not save the device registry: {error}") from error
+    return removed
+
+
+def set_default_device(identifier: str, *, path: Path | None = None) -> DeviceEntry:
+    """Make one phone the default; every phone keeps its profile id and store."""
+    target = path or config.LOCAL_ENV_PATH
+    try:
+        with private_file_lock(target):
+            values = config.read_local_env(target)
+            entries = list(parse_registry(values))
+            chosen = find_entry(entries, identifier)
+            if chosen is None:
+                raise RegistryError("no such phone")
+            if chosen.default:
+                return chosen
+            saved = _save(target, values, [chosen, *(e for e in entries if e is not chosen)])
+    except RegistryError:
+        raise
+    except (OSError, ValueError) as error:
+        raise RegistryError(f"could not save the device registry: {error}") from error
+    return saved[0]

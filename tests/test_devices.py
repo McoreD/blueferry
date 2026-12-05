@@ -186,3 +186,175 @@ def test_qualified_keys_round_trip():
 def test_plain_keys_are_never_read_as_qualified(key):
     assert devices.split_key(key) == ("", key)
     assert devices.is_qualified_key(key) is False
+
+
+def _saved(path, *lines: str) -> None:
+    path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+
+
+def test_add_device_appends_a_second_phone(tmp_path):
+    path = tmp_path / "local.env"
+    _saved(
+        path,
+        "BLUEFERRY_MAC=02:00:00:00:00:01",
+        f"BLUEFERRY_PROFILE_ID={_DEFAULT_ID}",
+        "BLUEFERRY_ADAPTER=hci0",
+        "BLUEFERRY_SHOW_NOTIFICATION_CONTENT=false",
+    )
+
+    entry = devices.add_device(
+        "02:00:00:00:00:02", adapter="hci1", profile_id=_SECOND_ID, path=path,
+    )
+
+    assert entry == devices.DeviceEntry("02:00:00:00:00:02", _SECOND_ID, "hci1", False)
+    assert devices.parse_registry(config.read_local_env(path)) == (
+        devices.DeviceEntry("02:00:00:00:00:01", _DEFAULT_ID, "hci0", True),
+        entry,
+    )
+    values = config.read_local_env(path)
+    assert values["BLUEFERRY_SHOW_NOTIFICATION_CONTENT"] == "false"
+    assert json.loads(values[devices.EXTRA_DEVICES_KEY]) == [
+        {"mac": "02:00:00:00:00:02", "profile_id": _SECOND_ID, "adapter": "hci1"},
+    ]
+
+
+def test_add_device_makes_the_first_phone_the_default(tmp_path):
+    path = tmp_path / "local.env"
+
+    entry = devices.add_device(
+        "02:00:00:00:00:02", adapter="hci1", profile_id=_SECOND_ID, path=path,
+    )
+
+    assert entry.default is True
+    values = config.read_local_env(path)
+    assert values["BLUEFERRY_MAC"] == "02:00:00:00:00:02"
+    assert values[config.PROFILE_ID_KEY] == _SECOND_ID
+    assert devices.EXTRA_DEVICES_KEY not in values
+
+
+def test_add_device_generates_a_uuid4_profile_id(tmp_path):
+    import uuid
+
+    entry = devices.add_device("02:00:00:00:00:02", adapter="hci0", path=tmp_path / "local.env")
+
+    assert uuid.UUID(entry.profile_id).version == 4
+
+
+def test_add_device_refuses_a_duplicate_and_invalid_input(tmp_path):
+    path = tmp_path / "local.env"
+    _saved(path, "BLUEFERRY_MAC=02:00:00:00:00:01", "BLUEFERRY_ADAPTER=hci0")
+
+    with pytest.raises(devices.RegistryError, match="already registered"):
+        devices.add_device("02:00:00:00:00:01", adapter="hci0", path=path)
+    with pytest.raises(devices.RegistryError, match="invalid Bluetooth device address"):
+        devices.add_device("nonsense", adapter="hci0", path=path)
+    with pytest.raises(devices.RegistryError, match="invalid Bluetooth adapter name"):
+        devices.add_device("02:00:00:00:00:02", adapter="usb0", path=path)
+    with pytest.raises(devices.RegistryError, match="invalid phone profile id"):
+        devices.add_device("02:00:00:00:00:02", adapter="hci0", profile_id="x", path=path)
+
+
+def test_remove_device_promotes_the_next_phone_and_keeps_their_ids(tmp_path):
+    path = tmp_path / "local.env"
+    _saved(
+        path,
+        "BLUEFERRY_MAC=02:00:00:00:00:01",
+        f"BLUEFERRY_PROFILE_ID={_DEFAULT_ID}",
+        "BLUEFERRY_ADAPTER=hci0",
+        f"{devices.EXTRA_DEVICES_KEY}=" + json.dumps([
+            {"mac": "02:00:00:00:00:02", "profile_id": _SECOND_ID, "adapter": "hci0"},
+            {"mac": "02:00:00:00:00:03", "profile_id": _THIRD_ID, "adapter": "hci0"},
+        ]),
+    )
+
+    removed = devices.remove_device(_DEFAULT_ID, path=path)
+
+    assert removed.profile_id == _DEFAULT_ID
+    assert [(e.mac, e.profile_id, e.default) for e in devices.parse_registry(
+        config.read_local_env(path)
+    )] == [
+        ("02:00:00:00:00:02", _SECOND_ID, True),
+        ("02:00:00:00:00:03", _THIRD_ID, False),
+    ]
+
+
+def test_remove_device_accepts_a_mac_and_empties_the_registry(tmp_path):
+    path = tmp_path / "local.env"
+    _saved(
+        path,
+        "BLUEFERRY_MAC=02:00:00:00:00:01",
+        f"BLUEFERRY_PROFILE_ID={_DEFAULT_ID}",
+        "BLUEFERRY_ADAPTER=hci0",
+        "BLUEFERRY_ANCS_ENABLED=true",
+        f"{devices.EXTRA_DEVICES_KEY}=" + json.dumps([
+            {"mac": "02:00:00:00:00:02", "profile_id": _SECOND_ID, "adapter": "hci0"},
+        ]),
+    )
+
+    assert devices.remove_device("02:00:00:00:00:02", path=path).mac == "02:00:00:00:00:02"
+    assert devices.parse_registry(config.read_local_env(path)) == (
+        devices.DeviceEntry("02:00:00:00:00:01", _DEFAULT_ID, "hci0", True),
+    )
+    devices.remove_device("02:00:00:00:00:01", path=path)
+    values = config.read_local_env(path)
+    assert devices.parse_registry(values) == ()
+    assert "BLUEFERRY_MAC" not in values
+    assert "BLUEFERRY_ANCS_ENABLED" not in values
+    assert devices.EXTRA_DEVICES_KEY not in values
+
+
+def test_remove_device_reports_an_unknown_phone(tmp_path):
+    path = tmp_path / "local.env"
+    _saved(path, "BLUEFERRY_MAC=02:00:00:00:00:01", "BLUEFERRY_ADAPTER=hci0")
+
+    with pytest.raises(devices.RegistryError, match="no such phone"):
+        devices.remove_device("02:00:00:00:00:09", path=path)
+
+
+def test_set_default_device_swaps_without_changing_ids(tmp_path):
+    path = tmp_path / "local.env"
+    _saved(
+        path,
+        "BLUEFERRY_MAC=02:00:00:00:00:01",
+        f"BLUEFERRY_PROFILE_ID={_DEFAULT_ID}",
+        "BLUEFERRY_ADAPTER=hci0",
+        f"{devices.EXTRA_DEVICES_KEY}=" + json.dumps([
+            {"mac": "02:00:00:00:00:02", "profile_id": _SECOND_ID, "adapter": "hci1"},
+        ]),
+    )
+
+    chosen = devices.set_default_device("02:00:00:00:00:02", path=path)
+
+    assert chosen == devices.DeviceEntry("02:00:00:00:00:02", _SECOND_ID, "hci1", True)
+    assert [(e.mac, e.profile_id, e.default) for e in devices.parse_registry(
+        config.read_local_env(path)
+    )] == [
+        ("02:00:00:00:00:02", _SECOND_ID, True),
+        ("02:00:00:00:00:01", _DEFAULT_ID, False),
+    ]
+
+
+def test_set_default_device_is_a_no_op_for_the_current_default(tmp_path):
+    path = tmp_path / "local.env"
+    _saved(
+        path,
+        "BLUEFERRY_MAC=02:00:00:00:00:01",
+        f"BLUEFERRY_PROFILE_ID={_DEFAULT_ID}",
+        "BLUEFERRY_ADAPTER=hci0",
+    )
+    before = path.read_text(encoding="utf-8")
+
+    assert devices.set_default_device("02:00:00:00:00:01", path=path).default is True
+    assert path.read_text(encoding="utf-8") == before
+    with pytest.raises(devices.RegistryError, match="no such phone"):
+        devices.set_default_device("02:00:00:00:00:09", path=path)
+
+
+def test_registry_writes_stay_owner_only(tmp_path):
+    import stat
+
+    path = tmp_path / "blueferry" / "local.env"
+
+    devices.add_device("02:00:00:00:00:01", adapter="hci0", path=path)
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600

@@ -85,3 +85,51 @@ def test_symlinked_state_directory_is_rejected(tmp_path, monkeypatch) -> None:
 
     with pytest.raises(PermissionError, match="symlink"):
         config.ensure_dirs()
+
+
+_PROFILE_ID = "11111111-1111-4111-8111-111111111111"
+_SECOND_ID = "22222222-2222-4222-8222-222222222222"
+
+
+def test_phone_state_directory_is_owner_only(isolated_state):
+    directory = config.ensure_phone_dirs(_PROFILE_ID)
+
+    assert directory == config.STATE_DIR / "phones" / _PROFILE_ID
+    assert _mode(config.STATE_DIR / "phones") == 0o700
+    assert _mode(directory) == 0o700
+    assert config.phone_events_db(_PROFILE_ID) == directory / "events.sqlite"
+    assert config.phone_contacts_db(_PROFILE_ID) == directory / "contacts.sqlite"
+    assert config.phone_calls_db(_PROFILE_ID) == directory / "calls.sqlite"
+    assert config.phone_settings_json(_PROFILE_ID).name == f"settings.{_PROFILE_ID}.json"
+
+
+def test_legacy_layout_keeps_the_existing_paths(isolated_state):
+    assert config.phone_events_db("") == config.EVENTS_DB
+    assert config.phone_contacts_db("") == config.CONTACTS_DB
+    assert config.phone_calls_db("") == config.CALLS_DB
+    assert config.phone_settings_json("") == config.SETTINGS_JSON
+    assert config.ensure_phone_dirs("") == config.STATE_DIR
+    assert config.delete_phone_storage("") == ()
+
+
+def test_invalid_profile_id_is_refused():
+    with pytest.raises(ValueError, match="invalid phone profile id"):
+        config.phone_state_dir("nonsense")
+    with pytest.raises(ValueError, match="invalid phone profile id"):
+        config.phone_settings_json("nonsense")
+
+
+def test_delete_phone_storage_removes_only_that_phone(isolated_state):
+    config.ensure_phone_dirs(_PROFILE_ID)
+    config.ensure_phone_dirs(_SECOND_ID)
+    (config.phone_state_dir(_SECOND_ID) / "events.sqlite").write_text("x", encoding="utf-8")
+    document = config.phone_settings_json(_SECOND_ID)
+    document.parent.mkdir(parents=True, exist_ok=True)
+    document.write_text("{}", encoding="utf-8")
+
+    removed = config.delete_phone_storage(_SECOND_ID)
+
+    assert set(removed) == {config.phone_state_dir(_SECOND_ID), document}
+    assert config.phone_state_dir(_PROFILE_ID).is_dir()
+    assert not document.exists()
+    assert config.delete_phone_storage(_SECOND_ID) == ()
