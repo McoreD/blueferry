@@ -89,11 +89,14 @@ def parse_registry(
 
     The default phone comes first and every other phone follows in the order
     it was saved. An entry with an invalid MAC, adapter or profile id is
-    ignored and logged, and a MAC may appear only once. With no usable
+    ignored and logged, and a MAC or a profile id may appear only once (the
+    first one is kept). With no usable
     default the first remaining phone answers as the default.
     """
     entries: list[DeviceEntry] = []
     seen: set[str] = set()
+    # A profile id names a phone's directory; two phones must never share one.
+    seen_ids: set[str] = set()
     default_mac = str(values.get("BLUEFERRY_MAC", "")).strip().upper()
     default_adapter = str(values.get("BLUEFERRY_ADAPTER", "")).strip() or "hci0"
     profile_id = (
@@ -107,14 +110,17 @@ def parse_registry(
             profile_id = ""
         entries.append(DeviceEntry(default_mac, profile_id, default_adapter, True))
         seen.add(default_mac)
+        if profile_id:
+            seen_ids.add(profile_id)
     elif default_mac:
         log.warning("ignoring the saved phone: its MAC or adapter is invalid")
     for item in _extra_items(values.get(EXTRA_DEVICES_KEY, "")):
         entry = _entry(item)
-        if entry is None or entry.mac in seen:
+        if entry is None or entry.mac in seen or entry.profile_id in seen_ids:
             log.warning("ignoring an invalid or duplicate phone entry")
             continue
         seen.add(entry.mac)
+        seen_ids.add(entry.profile_id)
         entries.append(entry)
     if entries and not entries[0].default:
         log.warning("no valid default phone is saved; the first phone answers as the default")
@@ -284,23 +290,73 @@ def check_removable(entry: DeviceEntry) -> None:
         raise RegistryError(NO_PROFILE_ID_TO_REMOVE)
 
 
+def same_phone(first: DeviceEntry, second: DeviceEntry) -> bool:
+    """Whether two entries name the same phone, profile id and adapter."""
+    return (first.mac, first.profile_id, first.adapter) == (
+        second.mac, second.profile_id, second.adapter,
+    )
+
+
+def _remove_locked(
+    target: Path, identifier: str, expected: DeviceEntry | None,
+) -> DeviceEntry:
+    """Drop one phone from `target`; the caller holds the registry lock."""
+    values = read_values_for_update(target)
+    entries = list(parse_registry(values))
+    removed = find_entry(entries, identifier)
+    if removed is None:
+        raise RegistryError("no such phone")
+    check_removable(removed)
+    if expected is not None and not same_phone(removed, expected):
+        raise RegistryError("that phone changed while it was being removed; try again")
+    remaining = [entry for entry in entries if entry is not removed]
+    if any(entry.profile_id == removed.profile_id for entry in remaining):
+        raise RegistryError("another phone uses the same profile id")
+    _save(target, values, remaining)
+    return removed
+
+
 def remove_device(identifier: str, *, path: Path | None = None) -> DeviceEntry:
     """Drop one phone and return it; a removed default promotes the next phone."""
     target = path or config.LOCAL_ENV_PATH
     try:
         with private_file_lock(target):
-            values = read_values_for_update(target)
-            entries = list(parse_registry(values))
-            removed = find_entry(entries, identifier)
-            if removed is None:
-                raise RegistryError("no such phone")
-            check_removable(removed)
-            _save(target, values, [entry for entry in entries if entry is not removed])
+            removed = _remove_locked(target, identifier, None)
     except RegistryError:
         raise
     except (OSError, ValueError) as error:
         raise RegistryError(f"could not save the device registry: {error}") from error
     return removed
+
+
+def remove_device_and_storage(
+    expected: DeviceEntry, *, path: Path | None = None,
+) -> tuple[Path, ...]:
+    """Drop `expected` from the registry and erase its stored data.
+
+    Both happen under the registry lock, and only while the saved entry for
+    that MAC still has the same profile id and adapter and no other phone
+    names that profile id, so a changed or damaged `local.env` can never
+    erase another phone's data. Returns the paths that were erased; a
+    failure to erase raises the original `OSError` after the entry is gone.
+    """
+    target = path or config.LOCAL_ENV_PATH
+    erased: tuple[Path, ...] = ()
+    erase_error: OSError | None = None
+    try:
+        with private_file_lock(target):
+            removed = _remove_locked(target, expected.mac, expected)
+            try:
+                erased = config.delete_phone_storage(removed.profile_id)
+            except OSError as error:
+                erase_error = error
+    except RegistryError:
+        raise
+    except (OSError, ValueError) as error:
+        raise RegistryError(f"could not save the device registry: {error}") from error
+    if erase_error is not None:
+        raise erase_error
+    return erased
 
 
 def set_default_device(identifier: str, *, path: Path | None = None) -> DeviceEntry:

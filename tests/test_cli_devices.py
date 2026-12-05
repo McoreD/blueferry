@@ -160,3 +160,28 @@ def test_remove_refuses_a_phone_without_a_profile_id(calls, monkeypatch):
     assert "no profile id" in result.output
     assert calls == []
     assert config.LOCAL_ENV_PATH.read_text(encoding="utf-8") == before
+
+
+def test_remove_keeps_everything_when_the_phone_changed_meanwhile(calls, monkeypatch):
+    """local.env changed between the first read and the removal."""
+    third = "33333333-3333-4333-8333-333333333333"
+    for profile_id in (_SECOND_ID, third):
+        config.ensure_phone_dirs(profile_id)
+
+    def stop_and_change():
+        calls.append("stop")
+        text = config.LOCAL_ENV_PATH.read_text(encoding="utf-8")
+        config.LOCAL_ENV_PATH.write_text(text.replace(_SECOND_ID, third), encoding="utf-8")
+
+    monkeypatch.setattr(pair_setup, "stop_user_service", stop_and_change)
+
+    result = CliRunner().invoke(cli.app, ["devices", "remove", "02:00:00:00:00:02"])
+
+    assert result.exit_code == 2
+    assert "changed" in result.output
+    assert calls == ["stop", "restart"]
+    assert [(e.mac, e.profile_id) for e in devices.load_registry()] == [
+        ("02:00:00:00:00:01", _DEFAULT_ID), ("02:00:00:00:00:02", third),
+    ]
+    assert config.phone_state_dir(_SECOND_ID).exists()
+    assert config.phone_state_dir(third).exists()

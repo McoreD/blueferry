@@ -2175,9 +2175,10 @@ class Daemon:
     def _finish_removal(self, entry: devices.DeviceEntry, link: DeviceLink) -> dict:
         """The blocking half of a removal: OBEX state, bond, registry, files."""
         link.close_sessions()
-        if devices.find_entry(devices.load_registry(), entry.mac) is None:
-            # Another writer removed it after this daemon started; its bond
-            # may belong to a new owner of the address now.
+        current = devices.find_entry(devices.load_registry(), entry.mac)
+        if current is None or not devices.same_phone(current, entry):
+            # Another writer removed or re-registered it after this daemon
+            # started; its bond and its address may belong to a new owner.
             raise NotFoundError("unknown phone")
         try:
             remove_bond(entry.mac, adapter=entry.adapter, clear_audio=entry.default)
@@ -2186,10 +2187,10 @@ class Daemon:
             # link back, and the caller may try again.
             raise NotReadyError(f"could not remove the Bluetooth bond: {error}") from error
         try:
-            devices.remove_device(entry.mac)
+            # Erases only what the entry removed under the registry lock owns.
+            removed = devices.remove_device_and_storage(entry)
         except devices.RegistryError as error:
             raise InvalidArgumentsError(str(error)) from error
-        removed = config.delete_phone_storage(entry.profile_id)
         log.info("removed %s and %d stored path(s)", entry.mac, len(removed))
         return {"id": entry.id, "mac": entry.mac, "removed_paths": len(removed)}
 

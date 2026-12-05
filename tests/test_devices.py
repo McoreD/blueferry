@@ -414,3 +414,90 @@ def test_remove_device_refuses_a_phone_without_a_profile_id(tmp_path):
     with pytest.raises(devices.RegistryError, match="no profile id"):
         devices.remove_device("02:00:00:00:00:01", path=path)
     assert path.read_text(encoding="utf-8") == before
+
+
+def test_a_repeated_profile_id_is_ignored_and_the_first_kept():
+    values = _values(**{devices.EXTRA_DEVICES_KEY: json.dumps([
+        {"mac": "02:00:00:00:00:02", "profile_id": _DEFAULT_ID, "adapter": "hci0"},
+        {"mac": "02:00:00:00:00:03", "profile_id": _SECOND_ID, "adapter": "hci0"},
+        {"mac": "02:00:00:00:00:04", "profile_id": _SECOND_ID, "adapter": "hci0"},
+    ])})
+
+    assert [(e.mac, e.profile_id) for e in devices.parse_registry(values)] == [
+        ("02:00:00:00:00:01", _DEFAULT_ID),
+        ("02:00:00:00:00:03", _SECOND_ID),
+    ]
+
+
+def _two_phones(path, *, second_id=_SECOND_ID, second_adapter="hci0"):
+    _saved(
+        path,
+        "BLUEFERRY_MAC=02:00:00:00:00:01",
+        f"BLUEFERRY_PROFILE_ID={_DEFAULT_ID}",
+        "BLUEFERRY_ADAPTER=hci0",
+        f"{devices.EXTRA_DEVICES_KEY}=" + json.dumps([
+            {"mac": "02:00:00:00:00:02", "profile_id": second_id, "adapter": second_adapter},
+        ]),
+    )
+
+
+def test_remove_device_and_storage_erases_the_removed_phones_folder(isolated_state):
+    path = config.LOCAL_ENV_PATH
+    path.parent.mkdir(parents=True)
+    _two_phones(path)
+    config.ensure_phone_dirs(_SECOND_ID)
+    config.ensure_phone_dirs(_DEFAULT_ID)
+    expected = devices.DeviceEntry("02:00:00:00:00:02", _SECOND_ID, "hci0", False)
+
+    removed = devices.remove_device_and_storage(expected, path=path)
+
+    assert removed == (config.phone_state_dir(_SECOND_ID),)
+    assert not config.phone_state_dir(_SECOND_ID).exists()
+    assert config.phone_state_dir(_DEFAULT_ID).exists()
+    assert [e.mac for e in devices.parse_registry(config.read_local_env(path))] == [
+        "02:00:00:00:00:01",
+    ]
+
+
+@pytest.mark.parametrize("changed", [
+    {"second_id": _THIRD_ID},
+    {"second_adapter": "hci1"},
+])
+def test_remove_device_and_storage_refuses_a_phone_that_changed(isolated_state, changed):
+    """local.env changed since the caller looked: neither entry nor folder goes."""
+    path = config.LOCAL_ENV_PATH
+    path.parent.mkdir(parents=True)
+    _two_phones(path, **changed)
+    before = path.read_text(encoding="utf-8")
+    for profile_id in (_SECOND_ID, _THIRD_ID):
+        config.ensure_phone_dirs(profile_id)
+    expected = devices.DeviceEntry("02:00:00:00:00:02", _SECOND_ID, "hci0", False)
+
+    with pytest.raises(devices.RegistryError, match="changed"):
+        devices.remove_device_and_storage(expected, path=path)
+
+    assert path.read_text(encoding="utf-8") == before
+    assert config.phone_state_dir(_SECOND_ID).exists()
+    assert config.phone_state_dir(_THIRD_ID).exists()
+
+
+def test_remove_device_and_storage_keeps_a_folder_another_phone_names(
+    isolated_state, monkeypatch,
+):
+    path = config.LOCAL_ENV_PATH
+    path.parent.mkdir(parents=True)
+    _two_phones(path)
+    before = path.read_text(encoding="utf-8")
+    config.ensure_phone_dirs(_SECOND_ID)
+    shared = (
+        devices.DeviceEntry("02:00:00:00:00:01", _DEFAULT_ID, "hci0", True),
+        devices.DeviceEntry("02:00:00:00:00:02", _SECOND_ID, "hci0", False),
+        devices.DeviceEntry("02:00:00:00:00:03", _SECOND_ID, "hci0", False),
+    )
+    monkeypatch.setattr(devices, "parse_registry", lambda *_args, **_kwargs: shared)
+
+    with pytest.raises(devices.RegistryError, match="another phone"):
+        devices.remove_device_and_storage(shared[1], path=path)
+
+    assert path.read_text(encoding="utf-8") == before
+    assert config.phone_state_dir(_SECOND_ID).exists()

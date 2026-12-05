@@ -1264,8 +1264,9 @@ def test_removing_a_phone_stops_its_link_and_requests_a_restart(make_daemon, mon
     monkeypatch.setattr(
         daemon_mod, "remove_bond", lambda mac, **kwargs: calls.append(f"bond:{mac}"),
     )
-    monkeypatch.setattr(daemon_mod.devices, "remove_device", lambda mac: _entries()[1])
-    monkeypatch.setattr(daemon_mod.config, "delete_phone_storage", lambda profile_id: ())
+    monkeypatch.setattr(
+        daemon_mod.devices, "remove_device_and_storage", lambda expected: (),
+    )
     monkeypatch.setattr(daemon_mod.GLib, "idle_add", lambda callback: calls.append("restart"))
 
     result = instance._remove_device(_SECOND_MAC)
@@ -1306,12 +1307,8 @@ def test_remove_device_runs_its_blocking_steps_on_the_worker(make_daemon, monkey
         daemon_mod, "remove_bond", lambda mac, **kwargs: calls.append(f"bond:{mac}"),
     )
     monkeypatch.setattr(
-        daemon_mod.devices, "remove_device",
-        lambda mac: calls.append(f"registry:{mac}") or _entries()[1],
-    )
-    monkeypatch.setattr(
-        daemon_mod.config, "delete_phone_storage",
-        lambda profile_id: calls.append(f"storage:{profile_id}") or (),
+        daemon_mod.devices, "remove_device_and_storage",
+        lambda expected: calls.append(f"registry+storage:{expected.profile_id}") or (),
     )
     monkeypatch.setattr(daemon_mod.GLib, "idle_add", lambda callback: calls.append("restart"))
     replies = []
@@ -1324,8 +1321,8 @@ def test_remove_device_runs_its_blocking_steps_on_the_worker(make_daemon, monkey
     ((operation, kwargs),) = jobs
     kwargs["on_success"](operation())
     assert calls == [
-        "stop", "sessions", f"bond:{_SECOND_MAC}", f"registry:{_SECOND_MAC}",
-        f"storage:{_SECOND_ID}", "restart",
+        "stop", "sessions", f"bond:{_SECOND_MAC}", f"registry+storage:{_SECOND_ID}",
+        "restart",
     ]
     assert replies[0]["id"] == _SECOND_ID
 
@@ -1375,7 +1372,8 @@ def test_a_bond_bluez_would_not_remove_keeps_the_phone_registered(make_daemon, m
 
     monkeypatch.setattr(daemon_mod, "remove_bond", refuse)
     monkeypatch.setattr(
-        daemon_mod.devices, "remove_device", lambda mac: pytest.fail("registry changed"),
+        daemon_mod.devices, "remove_device_and_storage",
+        lambda expected: pytest.fail("registry changed"),
     )
     restarts = []
     monkeypatch.setattr(daemon_mod.GLib, "idle_add", restarts.append)
@@ -1517,3 +1515,52 @@ def test_remove_device_refuses_a_phone_without_a_profile_id(make_daemon, monkeyp
     with pytest.raises(daemon_mod.InvalidArgumentsError, match="no profile id"):
         instance._remove_device(_DEFAULT_MAC)
     assert instance._registry_change_pending is False
+
+
+def test_remove_device_keeps_everything_when_the_phone_changed_since_start(
+    make_daemon, monkeypatch,
+):
+    """local.env now gives that MAC another profile id: nothing is removed."""
+    third = "33333333-3333-4333-8333-333333333333"
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    monkeypatch.setattr(instance._secondary_links[0], "stop", lambda: None)
+    _inline_worker(instance, monkeypatch)
+    monkeypatch.setattr(
+        daemon_mod, "remove_bond", lambda *args, **kwargs: pytest.fail("bond removed"),
+    )
+    changed = (_entries()[0], devices.DeviceEntry(_SECOND_MAC, third, "hci0", False))
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", lambda: changed)
+    monkeypatch.setattr(
+        daemon_mod.config, "delete_phone_storage",
+        lambda profile_id: pytest.fail(f"erased {profile_id}"),
+    )
+    monkeypatch.setattr(daemon_mod.GLib, "idle_add", lambda callback: None)
+    failures = []
+
+    instance._remove_device_async(_SECOND_ID, pytest.fail, failures.append)
+
+    assert isinstance(failures[0], daemon_mod.NotFoundError)
+
+
+def test_remove_device_erases_only_the_folder_of_the_entry_it_removed(
+    make_daemon, monkeypatch,
+):
+    monkeypatch.setattr(daemon_mod.devices, "load_registry", _entries)
+    instance = make_daemon()
+    monkeypatch.setattr(instance._secondary_links[0], "stop", lambda: None)
+    _inline_worker(instance, monkeypatch)
+    monkeypatch.setattr(daemon_mod, "remove_bond", lambda *args, **kwargs: None)
+    removals = []
+    monkeypatch.setattr(
+        daemon_mod.devices, "remove_device_and_storage",
+        lambda expected: removals.append(expected) or (),
+    )
+    monkeypatch.setattr(daemon_mod.GLib, "idle_add", lambda callback: None)
+    replies = []
+
+    instance._remove_device_async(_SECOND_ID, replies.append, pytest.fail)
+
+    # The registry lock decides what goes; the daemon passes the entry it checked.
+    assert removals == [_entries()[1]]
+    assert replies[0]["id"] == _SECOND_ID

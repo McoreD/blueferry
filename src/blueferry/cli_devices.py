@@ -99,11 +99,18 @@ def remove_device(mac: str) -> None:
         with audio_activity():
             pair_setup.stop_user_service()
             try:
+                current = devices.find_entry(devices.load_registry(), entry.mac)
+                if current is None or not devices.same_phone(current, entry):
+                    # Changed since the first read: the bond and the folder
+                    # may belong to another phone now.
+                    raise devices.RegistryError(
+                        "that phone changed while it was being removed; try again"
+                    )
                 pair_setup.remove_bond(
                     entry.mac, adapter=entry.adapter, clear_audio=entry.default,
                 )
-                devices.remove_device(entry.mac)
-                removed = config.delete_phone_storage(entry.profile_id)
+                # Erases only what the entry removed under the registry lock owns.
+                removed = devices.remove_device_and_storage(entry)
             finally:
                 # Never leave BlueFerry stopped, whatever failed above.
                 _restart()
