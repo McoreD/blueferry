@@ -477,6 +477,12 @@ def _find_device(mac: str, *, adapter: str | None = None) -> PairedDevice | None
     return matches[0] if matches else None
 
 
+def device_name(mac: str, *, adapter: str | None = None) -> str:
+    """The phone's BlueZ alias, or an empty string when BlueZ has no record."""
+    device = _find_device(mac, adapter=adapter)
+    return device.name if device is not None else ""
+
+
 def _device(mac: str, *, adapter: str | None = None) -> PairedDevice:
     normalized = mac.strip().upper()
     device = _find_device(normalized, adapter=adapter)
