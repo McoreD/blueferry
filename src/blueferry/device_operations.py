@@ -164,7 +164,7 @@ class DeviceOperations:
                 log.warning("leaving %s out of an all-phones answer: %s", link.mac, error)
         return answers
 
-    def _present(self, link: Any, item: object) -> object:
+    def _present(self, link: Any, item: object) -> Any:
         """Add the phone's identity and qualify its keys for another phone."""
         if not isinstance(item, Mapping):
             return item
@@ -187,7 +187,7 @@ class DeviceOperations:
                 ]
         return presented
 
-    def _present_other(self, link: Any, item: object) -> object:
+    def _present_other(self, link: Any, item: object) -> Any:
         """The default phone's answer stays exactly what an older client gets."""
         return item if link.is_default else self._present(link, item)
 

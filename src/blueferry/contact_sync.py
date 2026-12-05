@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from gi.repository import GLib
 
@@ -187,7 +187,7 @@ class ContactSync:
         revision = self._storage.revision
         storage = self._storage.snapshot(follow=True)
         pull = self._pull or contacts_module.pull_phonebook
-        options = {} if photos is None else {"photos": photos}
+        options: dict[str, Any] = {} if photos is None else {"photos": photos}
         if self._path is not None:
             options["path"] = self._path
         photos_revision = self._photos_revision
