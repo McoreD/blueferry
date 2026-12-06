@@ -1,3 +1,11 @@
+blueferry (0.9.1+mcored.1-1) unstable; urgency=medium
+
+  * First McoreD fork release, based on upstream 0.9.1 and later changes.
+  * Support more than one iPhone.
+  * Keep scanning past an iPhone that is already known.
+
+ -- BlueFerry Contributors <blueferry@weirdware.io>  Sun, 06 Dec 2026 09:00:00 +0800
+
 blueferry (0.9.1-1) unstable; urgency=medium
 
   * Continue pairing when ANCS advertising fails and avoid unpaired restart loops.

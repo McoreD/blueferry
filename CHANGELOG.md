@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## [0.9.1+mcored.1] - 2026-12-06
+
+McoreD fork release, based on upstream 0.9.1.
+
 ### Added
 
 - GTK: **Quick Reply from Message Popups** (Settings › Notifications ›
