@@ -188,6 +188,8 @@
 
 ### Fixed
 
+- **Scan for iPhone** no longer ends as soon as it sees an iPhone the computer
+  already knows, so a second iPhone has time to appear.
 - Pass BlueZ's `MaxCount` filter key to MAP `ListMessages` instead of
   `MaxListCount`, which obexd ignored. The message query now asks the iPhone
   for only the requested number of messages instead of up to 1024. The

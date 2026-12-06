@@ -405,6 +405,13 @@ def discover_devices(
         props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
         radio = dbus.Interface(obj, "org.bluez.Adapter1")
         props.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
+        # An iPhone BlueZ already knows (such as a paired one) must not end the
+        # scan before a second phone has had time to answer.
+        known = {
+            device.mac
+            for device in list_devices()
+            if device.likely_iphone and _on_adapter(device, selected)
+        }
         try:
             radio.StartDiscovery()
         except dbus.exceptions.DBusException as error:
@@ -414,7 +421,9 @@ def discover_devices(
         while True:
             discovered = list_devices()
             if any(
-                device.likely_iphone and _on_adapter(device, selected)
+                device.likely_iphone
+                and _on_adapter(device, selected)
+                and device.mac not in known
                 for device in discovered
             ):
                 break

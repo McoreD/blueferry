@@ -6,6 +6,7 @@ import json
 import stat
 import uuid
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 
 import pytest
 
@@ -60,7 +61,7 @@ def _device(*, paired: bool) -> pair_setup.PairedDevice:
 
 def test_discovery_stops_as_soon_as_an_iphone_appears(monkeypatch):
     phone = _device(paired=False)
-    scans = [[], [], [phone]]
+    scans = [[], [], [], [phone]]  # first read precedes the scan
     sleeps = []
     elapsed = 0.0
 
@@ -97,6 +98,84 @@ def test_discovery_stops_as_soon_as_an_iphone_appears(monkeypatch):
     assert pair_setup.discover_devices(8) == [phone]
     assert sleeps == [0.25, 0.25]
     assert elapsed < 8
+
+
+def _fake_discovery(monkeypatch, scan):
+    """Fake one adapter and a clock; ``scan(elapsed)`` is what BlueZ knows then."""
+    calls = {"elapsed": 0.0, "stopped": 0}
+
+    class Adapter:
+        def Set(self, *_args):
+            pass
+
+        def StartDiscovery(self):
+            pass
+
+        def StopDiscovery(self):
+            calls["stopped"] += 1
+
+    class ObjectManager:
+        def GetManagedObjects(self):
+            return {"/org/bluez/hci0": {"org.bluez.Adapter1": {}}}
+
+    class Bus:
+        def get_object(self, *_args):
+            return Adapter()
+
+    def sleep(seconds):
+        calls["elapsed"] += seconds
+
+    monkeypatch.setattr(pair_setup, "_object_manager", ObjectManager)
+    monkeypatch.setattr(pair_setup, "get_system_bus", Bus)
+    monkeypatch.setattr(pair_setup.dbus, "Interface", lambda value, _iface: value)
+    monkeypatch.setattr(pair_setup, "list_devices", lambda: scan(calls["elapsed"]))
+    monkeypatch.setattr(pair_setup.time, "monotonic", lambda: calls["elapsed"])
+    monkeypatch.setattr(pair_setup.time, "sleep", sleep)
+    return calls
+
+
+def test_discovery_keeps_scanning_past_an_already_paired_iphone(monkeypatch):
+    paired = _device(paired=True)
+    new = replace(
+        _device(paired=False),
+        mac="02:00:00:00:00:02",
+        device_path="/org/bluez/hci0/dev_02_00_00_00_00_02",
+    )
+    calls = _fake_discovery(
+        monkeypatch,
+        lambda elapsed: [paired, new] if elapsed >= 2 else [paired],
+    )
+
+    assert pair_setup.discover_devices(8) == [paired, new]
+    assert calls["elapsed"] == 2
+    assert calls["stopped"] == 1
+
+
+def test_discovery_stops_when_a_known_device_resolves_as_an_iphone(monkeypatch):
+    paired = _device(paired=True)
+    unresolved = replace(
+        _device(paired=False),
+        mac="02:00:00:00:00:02",
+        name="(unnamed)",
+        icon="",
+    )
+    resolved = replace(unresolved, name="Second iPhone")
+    calls = _fake_discovery(
+        monkeypatch,
+        lambda elapsed: [paired, resolved if elapsed >= 1 else unresolved],
+    )
+
+    assert pair_setup.discover_devices(8) == [paired, resolved]
+    assert calls["elapsed"] == 1
+
+
+def test_discovery_runs_to_the_deadline_when_no_new_iphone_appears(monkeypatch):
+    paired = _device(paired=True)
+    calls = _fake_discovery(monkeypatch, lambda _elapsed: [paired])
+
+    assert pair_setup.discover_devices(8) == [paired]
+    assert calls["elapsed"] == 8
+    assert calls["stopped"] == 1
 
 
 def test_discover_devices_starts_on_the_requested_adapter(monkeypatch):
@@ -155,7 +234,7 @@ def test_discover_devices_waits_for_an_iphone_on_the_requested_adapter(monkeypat
         uuids=frozenset(),
         services_resolved=False,
     )
-    scans = [[leftover], [leftover], [leftover, phone]]
+    scans = [[leftover], [leftover], [leftover], [leftover, phone]]
     sleeps = []
     elapsed = 0.0
 
